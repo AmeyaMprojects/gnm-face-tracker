@@ -23,8 +23,11 @@ const files = {
   meta: ['models/head_meta.json', 33e3],
   template: ['models/head_template.bin', 214e3],
   tris: ['models/head_tris.bin', 203e3],
-  expr: ['models/head_expr.bin', 18.7e6],
-  id: ['models/head_id.bin', 9.1e6],
+  expr: ['models/head_expr.bin', 20.5e6],
+  id: ['models/head_id.bin', 9.4e6],
+  skin: ['models/head_skin.bin', 71e3],
+  o2p: ['models/openxr_to_pca.bin', 104e3],
+  bsNames: ['models/openxr_names.json', 1.3e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
 };
@@ -267,11 +270,13 @@ const tracker = {
 let H = null;       // head data
 function setupHead(buf) {
   const meta = JSON.parse(new TextDecoder().decode(buf.meta));
-  const V = meta.num_vertices, NE = meta.num_expr, NI = meta.num_id;
+  const V = meta.num_vertices, NE = meta.num_expr_fit, NI = meta.num_id_fit;   // fitted components
+  const NEr = meta.num_expr, NIr = meta.num_id;                                  // rendered components
   const idx = meta.landmark_indices, L = idx.length, P = NE + NI;
   const T = new Float32Array(buf.template);
   const exprQ = new Int8Array(buf.expr), idQ = new Int8Array(buf.id);
-  const se = Float64Array.from(meta.expr_scale), si = Float64Array.from(meta.id_scale);
+  const seR = Float64Array.from(meta.expr_scale), siR = Float64Array.from(meta.id_scale);
+  const se = seR.subarray(0, NE), si = siR.subarray(0, NI);
   // Landmark-only bases: B[p][l][c], expression rows first, then identity.
   const B = new Float64Array(P * L * 3);
   for (let p = 0; p < P; p++) {
@@ -288,7 +293,9 @@ function setupHead(buf) {
   for (let l = 0; l < L; l++) for (let c = 0; c < 3; c++) cm[c] += lmT[l * 3 + c] / L;
   let xr = [Infinity, -Infinity];
   for (let l = 0; l < L; l++) { xr[0] = Math.min(xr[0], lmT[l * 3]); xr[1] = Math.max(xr[1], lmT[l * 3]); }
-  H = {meta, V, NE, NI, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm,
+  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm,
+       skin: new Uint8Array(buf.skin), o2p: new Float32Array(buf.o2p),
+       bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
        lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
        tris: new Uint16Array(buf.tris), conn: meta.connectivity};
 }
@@ -300,7 +307,7 @@ const fit = {
     this.beta = new Float64Array(H.NE); this.alpha = new Float64Array(H.NI);
     this.X = new Float64Array(H.L * 3); this.calib = 0;
   },
-  recalibrate() { this.alpha.fill(0); this.calib = 0; renderer.setIdentity(this.alpha); },
+  recalibrate() { this.alpha.fill(0); this.calib = 0; manip.updateIdentity(); },
   setCamera(w, h) { const f = Math.max(w, h); this.K = {f, cx: w / 2, cy: h / 2}; },
   points() {   // current shape at the landmark vertices
     const {L, NE, NI, B, lmT} = H, X = this.X, P = NE + NI;
@@ -422,7 +429,7 @@ const fit = {
       this.solveShape(obs, faceScale, calibrating);
       if (calibrating) {
         this.calib++;
-        if (this.calib % 2 === 0 || this.calib === CALIB_FRAMES) renderer.setIdentity(this.alpha);
+        if (this.calib % 2 === 0 || this.calib === CALIB_FRAMES) manip.updateIdentity();
       }
       this.solvePose(obs, this.points(), 2, faceScale);
     }
@@ -568,6 +575,8 @@ class OneEuro {   // smooth when still, responsive when moving
 const VS = `#version 300 es
 precision highp float; precision highp int;
 in vec3 aBase;
+in vec4 aSkin;                   // skinning weights: neck, head, left eye, right eye
+uniform mat4 uJ[4];              // joint transforms (model space)
 uniform highp sampler2D uBasis;  // RGBA8_SNORM, texel (k*V + v)
 uniform highp sampler2D uCoef;   // R32F, coef[k] (already * scale * 127)
 uniform int uNumExpr, uV;
@@ -582,6 +591,8 @@ void main() {
     int i = k * uV + v;
     p += c * texelFetch(uBasis, ivec2(i & 4095, i >> 12), 0).xyz;
   }
+  vec4 ph = vec4(p, 1.0);
+  p = aSkin.x * (uJ[0] * ph).xyz + aSkin.y * (uJ[1] * ph).xyz + aSkin.z * (uJ[2] * ph).xyz + aSkin.w * (uJ[3] * ph).xyz;
   vec3 q = uR * p + uT;
   vPos = q;
   gl_Position = uProj * vec4(q, 1.0);
@@ -611,12 +622,12 @@ const renderer = {
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
     const pr = gl.createProgram();
     gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS));
-    gl.bindAttribLocation(pr, 0, 'aBase'); gl.linkProgram(pr);
+    gl.bindAttribLocation(pr, 0, 'aBase'); gl.bindAttribLocation(pr, 1, 'aSkin'); gl.linkProgram(pr);
     if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
     this.pr = pr;
     this.u = {};
-    for (const n of ['uBasis', 'uCoef', 'uNumExpr', 'uV', 'uR', 'uT', 'uProj', 'uColor', 'uAlpha']) this.u[n] = gl.getUniformLocation(pr, n);
-    const {V, NE} = H;
+    for (const n of ['uBasis', 'uCoef', 'uNumExpr', 'uV', 'uR', 'uT', 'uProj', 'uColor', 'uAlpha', 'uJ']) this.u[n] = gl.getUniformLocation(pr, n);
+    const {V} = H, NE = H.NEr;
     // basis texture
     const texels = NE * V, rows = Math.ceil(texels / 4096);
     const data = new Int8Array(4096 * rows * 4);
@@ -637,13 +648,18 @@ const renderer = {
     this.baseBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.baseBuf);
     gl.bufferData(gl.ARRAY_BUFFER, H.T, gl.DYNAMIC_DRAW);
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    this.skinBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.skinBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, H.skin, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+    this.joints = new Float32Array(64);
+    for (let j = 0; j < 4; j++) this.joints[j * 16] = this.joints[j * 16 + 5] = this.joints[j * 16 + 10] = this.joints[j * 16 + 15] = 1;
     this.ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, H.tris, gl.STATIC_DRAW);
     this.nIdx = H.tris.length;
     this.base = new Float32Array(H.T);
   },
-  setIdentity(alpha) {
-    const {V, NI, idQ, si, T} = H, b = this.base, n = V * 3;
+  setIdentity(alpha) {   // alpha: rendered identity coefficients (length NIr)
+    const {V, idQ, T} = H, NI = H.NIr, si = H.siR, b = this.base, n = V * 3;
     b.set(T);
     for (let k = 0; k < NI; k++) {
       const c = alpha[k] * si[k];
@@ -654,9 +670,11 @@ const renderer = {
     const gl = this.gl; gl.bindBuffer(gl.ARRAY_BUFFER, this.baseBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, b);
   },
   setExpression(beta) {
-    for (let k = 0; k < H.NE; k++) this.coef[k] = beta ? beta[k] * H.se[k] * 127 : 0;
+    for (let k = 0; k < H.NEr; k++) this.coef[k] = beta && k < beta.length ? beta[k] * H.seR[k] * 127 : 0;
     const gl = this.gl; gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.coefTex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, H.NE, 1, gl.RED, gl.FLOAT, this.coef);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, H.NEr, 1, gl.RED, gl.FLOAT, this.coef);
+  },
+  setJoints(mats) { this.joints.set(mats);
   },
   resize() {
     const c = this.gl.canvas, dpr = Math.min(devicePixelRatio || 1, 2);
@@ -679,7 +697,8 @@ const renderer = {
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.basisTex);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.coefTex);
     gl.uniform1i(this.u.uBasis, 0); gl.uniform1i(this.u.uCoef, 1);
-    gl.uniform1i(this.u.uNumExpr, H.NE); gl.uniform1i(this.u.uV, H.V);
+    gl.uniform1i(this.u.uNumExpr, H.NEr); gl.uniform1i(this.u.uV, H.V);
+    gl.uniformMatrix4fv(this.u.uJ, false, this.joints);
     // OpenCV-style R (row-major) -> GLSL column-major mat3
     gl.uniformMatrix3fv(this.u.uR, false, [R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]]);
     gl.uniform3fv(this.u.uT, t);
@@ -703,6 +722,232 @@ const renderer = {
     gl.drawElements(gl.TRIANGLES, this.nIdx, gl.UNSIGNED_SHORT, 0);
   },
 };
+
+
+// --------------------------------------------------------------------------
+// Manipulation panel: take over, or add to, the tracked face
+// --------------------------------------------------------------------------
+// Expression sliders are named OpenXR blendshapes. They're turned into GNM
+// expression coefficients with GNM's OpenXR->PCA matrix (for the 3D head) and
+// added to the outgoing blendshapes as-is (for Send to apps).
+const PANEL = {
+  identity: [
+    {group: 'Head shape', items: [0, 1, 2, 3, 4].map((k) => ({id: `id${k}`, label: `Head PC ${k + 1}`, comp: k, min: -3, max: 3}))},
+    {group: 'Teeth', items: [0, 1, 2].map((k) => ({id: `teeth${k}`, label: `Teeth PC ${k + 1}`, comp: 173 + k, min: -3, max: 3}))},
+    {group: 'Eyeballs', items: [0, 1].map((k) => ({id: `eyes${k}`, label: `Eyeball PC ${k + 1}`, comp: 170 + k, min: -3, max: 3}))},
+  ],
+  expression: [
+    {group: 'Eyes', items: [
+      {id: 'blinkL', label: 'Blink left', bs: ['eyes_closed_l']},
+      {id: 'blinkR', label: 'Blink right', bs: ['eyes_closed_r']},
+      {id: 'wide', label: 'Wide eyes', bs: ['upper_lid_raiser_l', 'upper_lid_raiser_r']},
+      {id: 'squint', label: 'Squint', bs: ['lid_tightener_l', 'lid_tightener_r']}]},
+    {group: 'Brows', items: [
+      {id: 'browIn', label: 'Inner brows up', bs: ['inner_brow_raiser_l', 'inner_brow_raiser_r']},
+      {id: 'browOut', label: 'Outer brows up', bs: ['outer_brow_raiser_l', 'outer_brow_raiser_r']},
+      {id: 'browDown', label: 'Brows down', bs: ['brow_lowerer_l', 'brow_lowerer_r']}]},
+    {group: 'Mouth & jaw', items: [
+      {id: 'jaw', label: 'Jaw open', bs: ['jaw_drop']},
+      {id: 'jawSide', label: 'Jaw sideways', bs: ['jaw_sideways_left'], neg: ['jaw_sideways_right'], bipolar: true},
+      {id: 'smileL', label: 'Smile left', bs: ['lip_corner_puller_l']},
+      {id: 'smileR', label: 'Smile right', bs: ['lip_corner_puller_r']},
+      {id: 'frown', label: 'Frown', bs: ['lip_corner_depressor_l', 'lip_corner_depressor_r']},
+      {id: 'pucker', label: 'Pucker', bs: ['lip_pucker_l', 'lip_pucker_r']},
+      {id: 'funnel', label: 'Funnel', bs: ['lip_funneler_lb', 'lip_funneler_lt', 'lip_funneler_rb', 'lip_funneler_rt']},
+      {id: 'stretch', label: 'Stretch', bs: ['lip_stretcher_l', 'lip_stretcher_r']},
+      {id: 'mouthSide', label: 'Mouth sideways', bs: ['mouth_left'], neg: ['mouth_right'], bipolar: true}]},
+    {group: 'Cheeks & nose', items: [
+      {id: 'puff', label: 'Cheek puff', bs: ['cheek_puff_l', 'cheek_puff_r']},
+      {id: 'cheekUp', label: 'Cheeks up', bs: ['cheek_raiser_l', 'cheek_raiser_r']},
+      {id: 'sneer', label: 'Nose wrinkle', bs: ['nose_wrinkler_l', 'nose_wrinkler_r']}]},
+    {group: 'Tongue & pupils', items: [
+      {id: 'tongue', label: 'Tongue out', bs: ['tongue_out']},
+      {id: 'tongueSide', label: 'Tongue sideways', bs: ['tongue_left'], neg: ['tongue_right'], bipolar: true},
+      {id: 'pupil', label: 'Pupil size', comp: 382, min: -3, max: 3}]},
+  ],
+  pose: [
+    {group: 'Neck', items: [
+      {id: 'neckYaw', label: 'Neck turn', joint: 0, axis: 1}, {id: 'neckPitch', label: 'Neck nod', joint: 0, axis: 0},
+      {id: 'neckRoll', label: 'Neck tilt', joint: 0, axis: 2}]},
+    {group: 'Head', items: [
+      {id: 'headYaw', label: 'Head turn', joint: 1, axis: 1}, {id: 'headPitch', label: 'Head nod', joint: 1, axis: 0},
+      {id: 'headRoll', label: 'Head tilt', joint: 1, axis: 2}]},
+    {group: 'Eyes (gaze)', items: [
+      {id: 'eyeLYaw', label: 'Left eye left/right', joint: 2, axis: 1, max: 35}, {id: 'eyeLPitch', label: 'Left eye up/down', joint: 2, axis: 0, max: 35},
+      {id: 'eyeRYaw', label: 'Right eye left/right', joint: 3, axis: 1, max: 35}, {id: 'eyeRPitch', label: 'Right eye up/down', joint: 3, axis: 0, max: 35}]},
+  ],
+};
+for (const tab of Object.keys(PANEL)) for (const g of PANEL[tab]) for (const it of g.items) {
+  if (tab === 'expression' && it.min === undefined) { it.min = -1; it.max = 1; }
+  if (tab === 'pose') { it.max = it.max || 45; it.min = -it.max; }
+}
+
+const manip = {
+  values: {},                                       // slider id -> value
+  mode: {identity: 'learned', expression: 'track', pose: 'track'},
+  gain: 1,                                          // exaggerate the tracked expression
+  frozen: null,                                     // {e, R, t} snapshot of the tracked face
+  get(id) { return this.values[id] || 0; },
+  // Expression added by the sliders: GNM coefficients (for the head) and
+  // blendshape offsets (for sending)
+  sliderExpr() {
+    const out = new Float64Array(H.NEr), bs = {};
+    for (const g of PANEL.expression) for (const it of g.items) {
+      const v = this.get(it.id);
+      if (!v) continue;
+      if (it.comp !== undefined) { out[it.comp] += v; continue; }
+      const names = v < 0 && it.neg ? it.neg : it.bs, a = it.bipolar ? Math.abs(v) : v;
+      for (const n of names) {
+        bs[n] = (bs[n] || 0) + a;
+        const i = H.bsNames.indexOf(n), row = i * H.NEr;
+        for (let k = 0; k < H.NEr; k++) out[k] += a * H.o2p[row + k];
+      }
+    }
+    return {pca: out, bs};
+  },
+  // Final expression (length NEr) from the tracked one (length NE or null)
+  expression(tracked) {
+    const e = new Float64Array(H.NEr), m = this.mode.expression;
+    if (tracked && m !== 'override') for (let k = 0; k < tracked.length; k++) e[k] = tracked[k] * this.gain;
+    if (m !== 'track') { const {pca} = this.sliderExpr(); for (let k = 0; k < e.length; k++) e[k] += pca[k]; }
+    return e;
+  },
+  identity() {
+    const a = new Float64Array(H.NIr), m = this.mode.identity;
+    if (m !== 'override') a.set(fit.alpha);
+    if (m !== 'learned') for (const g of PANEL.identity) for (const it of g.items) a[it.comp] += this.get(it.id);
+    return a;
+  },
+  updateIdentity() { renderer.setIdentity(this.identity()); this.jointsDirty = true; },
+  // Joint rotations (radians, model axes) and the 4 joint transforms
+  jointRot() {
+    const r = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    if (this.mode.pose === 'track') return r;
+    for (const g of PANEL.pose) for (const it of g.items) r[it.joint][it.axis] += (this.get(it.id) * Math.PI) / 180;
+    return r;
+  },
+  jointMats() {
+    const a = this.identity(), JP = H.meta.joint_positions, JB = H.meta.joint_id_basis, par = H.meta.joint_parents;
+    const P = JP.map((p, j) => { const q = p.slice(); for (let k = 0; k < a.length; k++) if (a[k]) for (let c = 0; c < 3; c++) q[c] += a[k] * JB[k][j][c]; return q; });
+    const rot = this.jointRot(), G = [], out = new Float32Array(64);
+    for (let j = 0; j < 4; j++) {
+      const Rj = rodrigues(rot[j]), pj = P[j], Rp = mat3vec(Rj, pj);
+      const L = [Rj[0], Rj[1], Rj[2], pj[0] - Rp[0], Rj[3], Rj[4], Rj[5], pj[1] - Rp[1], Rj[6], Rj[7], Rj[8], pj[2] - Rp[2], 0, 0, 0, 1];
+      G[j] = par[j] < 0 ? L : mat4mul(G[par[j]], L);
+      for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) out[j * 16 + c * 4 + r] = G[j][r * 4 + c];   // column-major
+    }
+    this.headRot = matmul3(rodrigues(rot[0]), rodrigues(rot[1]));   // neck * head, for sending
+    return out;
+  },
+  // Blendshapes to send: tracked (mapper) + slider offsets, or sliders only
+  blendshapesOut(trackedBs) {
+    const m = this.mode.expression, {bs} = m === 'track' ? {bs: {}} : this.sliderExpr(), out = {};
+    for (const n of H.bsNames) {
+      let v = (m !== 'override' && trackedBs ? trackedBs[n] : 0) + (bs[n] || 0);
+      out[n] = Math.round(Math.max(0, Math.min(1, v)) * 1e4) / 1e4;
+    }
+    if (this.mode.pose !== 'track') {   // gaze from the eye sliders
+      const look = (deg) => Math.max(0, Math.min(1, deg / 30));
+      for (const [side, y, p] of [['l', 'eyeLYaw', 'eyeLPitch'], ['r', 'eyeRYaw', 'eyeRPitch']]) {
+        out[`eyes_look_left_${side}`] = look(this.get(y)); out[`eyes_look_right_${side}`] = look(-this.get(y));
+        out[`eyes_look_up_${side}`] = look(-this.get(p)); out[`eyes_look_down_${side}`] = look(this.get(p));
+      }
+    }
+    return out;
+  },
+};
+function mat4mul(a, b) {
+  const o = new Array(16);
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { let s = 0; for (let k = 0; k < 4; k++) s += a[i * 4 + k] * b[k * 4 + j]; o[i * 4 + j] = s; }
+  return o;
+}
+
+function buildPanel() {
+  const root = $('panel');
+  const tabs = root.querySelector('.ptabs'), body = root.querySelector('.pbody');
+  const MODES = {identity: [['learned', 'Learned'], ['add', 'Add'], ['override', 'Override']],
+    expression: [['track', 'Tracked'], ['add', 'Add'], ['override', 'Override']],
+    pose: [['track', 'Tracked'], ['add', 'Add'], ['override', 'Override']]};
+  const HELP = {identity: 'Head shape learned from your face, plus or instead of these components (σ units).',
+    expression: 'Tracked expression, plus or instead of these named blendshapes.',
+    pose: 'Tracked head pose, plus or instead of these joint rotations (degrees).'};
+  const count = (t) => PANEL[t].reduce((a, g) => a + g.items.length, 0);
+  let current = 'expression';
+  const sliders = [];
+  for (const t of Object.keys(PANEL)) {
+    const b = document.createElement('button');
+    b.className = 'ptab'; b.dataset.tab = t;
+    b.innerHTML = `${t[0].toUpperCase() + t.slice(1)} <span class="pcount">${count(t)}</span>`;
+    b.onclick = () => show(t);
+    tabs.appendChild(b);
+    const page = document.createElement('div');
+    page.className = 'ppage'; page.dataset.tab = t;
+    const head = document.createElement('div'); head.className = 'phead';
+    head.innerHTML = `<div class="pseg">${MODES[t].map(([v, l]) => `<button data-mode="${v}">${l}</button>`).join('')}</div>
+      <button class="preset">Reset</button>`;
+    page.appendChild(head);
+    const help = document.createElement('div'); help.className = 'phelp'; help.textContent = HELP[t]; page.appendChild(help);
+    if (t === 'expression') {
+      const ex = document.createElement('div'); ex.className = 'pcard';
+      ex.innerHTML = `<div class="prow"><label>Exaggerate tracked</label><input type="range" min="0" max="3" step="0.01" value="1" id="pGain"><output>×1.00</output></div>
+        <div class="prow"><label>Freeze tracked face</label><input type="checkbox" id="pFreeze"><span class="pnote">hold the current tracked expression & pose</span></div>`;
+      page.appendChild(ex);
+    }
+    for (const g of PANEL[t]) {
+      const card = document.createElement('div'); card.className = 'pcard';
+      card.innerHTML = `<div class="pgroup">${g.group} <span class="pcount">${g.items.length}</span></div>`;
+      for (const it of g.items) {
+        const row = document.createElement('div'); row.className = 'prow';
+        const step = t === 'pose' ? 0.5 : 0.01;
+        row.innerHTML = `<label>${it.label}</label><input type="range" min="${it.min}" max="${it.max}" step="${step}" value="0"><output>0.00</output>`;
+        const inp = row.querySelector('input'), outp = row.querySelector('output');
+        const fmtv = (v) => (t === 'pose' ? `${v > 0 ? '+' : ''}${v.toFixed(1)}°` : `${v > 0 ? '+' : ''}${v.toFixed(2)}`);
+        const set = (v) => {
+          manip.values[it.id] = v; inp.value = v; outp.textContent = v ? fmtv(v) : (t === 'pose' ? '0.0°' : '0.00');
+          outp.classList.toggle('on', v !== 0);
+          if (v !== 0 && manip.mode[t] === MODES[t][0][0]) setMode(t, 'add');   // touching a slider switches to Add
+          if (t === 'identity') manip.updateIdentity(); else if (t === 'pose') manip.jointsDirty = true;
+          redrawIfIdle();
+        };
+        inp.oninput = () => set(Number(inp.value));
+        inp.ondblclick = () => set(0);
+        sliders.push({tab: t, set});
+        card.appendChild(row);
+      }
+      page.appendChild(card);
+    }
+    head.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => setMode(t, b.dataset.mode)));
+    head.querySelector('.preset').onclick = () => sliders.filter((x) => x.tab === t).forEach((x) => x.set(0));
+    body.appendChild(page);
+  }
+  function setMode(t, m) {
+    manip.mode[t] = m;
+    root.querySelectorAll(`.ppage[data-tab="${t}"] [data-mode]`).forEach((b) => b.classList.toggle('sel', b.dataset.mode === m));
+    root.querySelector(`.ptab[data-tab="${t}"]`).classList.toggle('active-mode', m !== MODES[t][0][0]);
+    if (t === 'identity') manip.updateIdentity(); else manip.jointsDirty = true;
+    redrawIfIdle();
+  }
+  function show(t) {
+    current = t;
+    root.querySelectorAll('.ptab').forEach((b) => b.classList.toggle('sel', b.dataset.tab === t));
+    root.querySelectorAll('.ppage').forEach((p) => (p.hidden = p.dataset.tab !== t));
+  }
+  for (const t of Object.keys(PANEL)) setMode(t, manip.mode[t]);
+  show(current);
+  $('pGain').oninput = (e) => { manip.gain = Number(e.target.value); e.target.nextElementSibling.textContent = `×${manip.gain.toFixed(2)}`; redrawIfIdle(); };
+  $('pGain').ondblclick = (e) => { e.target.value = 1; e.target.oninput(e); };
+  $('pFreeze').onchange = (e) => {
+    manip.frozen = e.target.checked && view.R ? {e: Float64Array.from(view.e), R: view.R.slice(), t: view.t.slice()} : null;
+    if (e.target.checked && !manip.frozen) e.target.checked = false;
+  };
+  $('pResetAll').onclick = () => {
+    sliders.forEach((x) => x.set(0));
+    for (const t of Object.keys(PANEL)) setMode(t, MODES[t][0][0]);
+    $('pGain').value = 1; $('pGain').oninput({target: $('pGain')});
+    $('pFreeze').checked = false; manip.frozen = null;
+  };
+}
+function redrawIfIdle() { if (!state.running && renderer.gl && fit.K) draw(0.03, false, 0, 0); }
 
 // --------------------------------------------------------------------------
 // UI + main loop
@@ -833,47 +1078,62 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   const sr = stage.getBoundingClientRect(), vr = $('videoPane').getBoundingClientRect(), pr = $('panelPane').getBoundingClientRect();
   const toView = (r) => ({x: Math.round((r.left - sr.left) * dpr), y: Math.round((r.top - sr.top) * dpr), w: Math.round(r.width * dpr), h: Math.round(r.height * dpr)});
   const hud = [];
-  let R = null, t = null;
+  const FRONT = [1, 0, 0, 0, -1, 0, 0, 0, -1];   // face looking at the camera
+  let R = null, t = null, trackedE = null, live = ok || holding;
   if (ok) {
     const e = smoothExpr.filter(fit.beta, dt);
     R = smoothRot.filter(fit.R, dt); t = Array.from(smoothPos.filter(fit.t, dt));
     view.R = R; view.t = t; view.e = Float64Array.from(e); view.pts = lastPred.pts; view.time = performance.now();
-    renderer.setExpression($('tExpr').checked ? e : null);
+    trackedE = e;
     const eu = eulerDeg(R);
     stats.shown.push([eu.yaw, eu.pitch, eu.roll]);
     stats.exprShown.push(Array.from(e.slice(200, 210)));
-    if (sender.enabled && sender.mapper) {
-      const [bx0, by0, bx1, by1] = bbox(lastPred.pts);
-      const msg = {t: Date.now() / 1000, found: true, yaw: eu.yaw, pitch: eu.pitch, roll: eu.roll,
-        rvec: quatToVec(rotToQuat(R)), quat: rotToQuat(R), tvec: t, confidence: 1 / (1 + lastPred.medSigma),
-        face: {x: (bx0 + bx1) / 2, y: (by0 + by1) / 2, w: bx1 - bx0, h: by1 - by0, scale: (bx1 - bx0) / (0.25 * state.w)},
-        image: {w: state.w, h: state.h}};
-      const exprForBs = $('tExpr').checked ? Float64Array.from(e) : new Float64Array(H.NE);
-      pendingSend = sender.blendshapes(exprForBs).then((bs) => { msg.blendshapes = bs; sender.send(msg); showBlendshapes(bs); })
-        .catch((err) => console.warn('blendshape mapping failed', err));
-    }
-    $('iPose').textContent = `yaw ${eu.yaw.toFixed(0)}°  pitch ${eu.pitch.toFixed(0)}°  roll ${eu.roll.toFixed(0)}°`;
     hud.push(`yaw ${fmt(eu.yaw)}  pitch ${fmt(eu.pitch)}  roll ${fmt(eu.roll)}`);
     if ($('tExpr').checked && fit.calib < CALIB_FRAMES) hud.push(`learning your face ${fit.calib}/${CALIB_FRAMES} – look at the camera`);
     if ($('tLandmarks').checked) drawLandmarks(lastPred.pts, R, t);
   } else if (holding) {
-    R = view.R; t = view.t;   // brief dropout: keep showing the last pose
+    R = view.R; t = view.t; trackedE = view.e;   // brief dropout: keep showing the last pose
     hud.push('…');
   } else {
-    if (sender.enabled && (state.stream || video.src)) sender.send({t: Date.now() / 1000, found: false});
     hud.push(video.src.endsWith('sample.mp4') || state.stream ? 'looking for a face…' : '');
-    renderer.setExpression(null);
-    $('iPose').textContent = '–';
   }
+  if (!$('tExpr').checked) trackedE = null;
+  if (manip.frozen) { trackedE = manip.frozen.e; R = manip.frozen.R; t = manip.frozen.t; live = true; hud.push('frozen'); }
+  // --- manipulation: tracked (+ sliders | sliders only)
+  const Rg = manip.mode.pose === 'override' || !R ? FRONT : R;
+  const finalE = manip.expression(trackedE);
+  renderer.setExpression(finalE);
+  renderer.setJoints(manip.jointMats());
+  const Rsend = matmul3(Rg, manip.headRot);
+  const eu = eulerDeg(Rsend);
+  const manipulated = manip.mode.expression !== 'track' || manip.mode.pose !== 'track' || manip.mode.identity !== 'learned' || manip.gain !== 1;
+  if (manipulated) hud.push('manipulated');
+  $('iPose').textContent = live || manip.mode.pose === 'override' ? `yaw ${eu.yaw.toFixed(0)}°  pitch ${eu.pitch.toFixed(0)}°  roll ${eu.roll.toFixed(0)}°` : '–';
+  // --- send to apps
+  const sending = live || manip.mode.expression === 'override' || manip.mode.pose === 'override';
+  if (sender.enabled && sender.mapper && sending) {
+    const msg = {t: Date.now() / 1000, found: true, yaw: eu.yaw, pitch: eu.pitch, roll: eu.roll,
+      rvec: quatToVec(rotToQuat(Rsend)), quat: rotToQuat(Rsend), tvec: t || [0, 0, 0.6], confidence: lastPred ? 1 / (1 + lastPred.medSigma) : 0,
+      image: {w: state.w, h: state.h}, manipulated};
+    if (lastPred) {
+      const [bx0, by0, bx1, by1] = bbox(lastPred.pts);
+      msg.face = {x: (bx0 + bx1) / 2, y: (by0 + by1) / 2, w: bx1 - bx0, h: by1 - by0, scale: (bx1 - bx0) / (0.25 * state.w)};
+    }
+    // Blendshapes = mapper(tracked expression x gain) + slider offsets
+    const trackedOnly = new Float64Array(H.NEr);
+    if (trackedE && manip.mode.expression !== 'override') for (let k = 0; k < trackedE.length; k++) trackedOnly[k] = trackedE[k] * manip.gain;
+    pendingSend = sender.blendshapes(trackedOnly).then((bs) => { msg.blendshapes = manip.blendshapesOut(bs); sender.send(msg); showBlendshapes(msg.blendshapes); })
+      .catch((err) => console.warn('blendshape mapping failed', err));
+  } else if (sender.enabled && (state.stream || video.src)) sender.send({t: Date.now() / 1000, found: false});
+  // --- render
   const cam = {f: fit.K.f, cx: fit.K.cx, cy: fit.K.cy, W: state.w, H: state.h};
-  if ((ok || holding) && $('tMesh').checked) renderer.draw(toView(vr), cam, R, t, mirror, [1.0, 0.78, 0.36], 0.72);
+  if (live && t && $('tMesh').checked) renderer.draw(toView(vr), cam, Rg, t, mirror, [1.0, 0.78, 0.36], 0.72);
   if ($('tPanel').checked) {
-    const Rp = R || [1, 0, 0, 0, -1, 0, 0, 0, -1];
     const dist = 2.3 * H.meta.units_extent;
-    const Rc = mat3vec(Rp, H.cm);
+    const Rc = mat3vec(Rg, H.cm);
     const tp = [-Rc[0], -Rc[1], dist - Rc[2]];
     const pcam = {f: 1.4 * state.h, cx: state.w / 2, cy: state.h / 2, W: state.w, H: state.h};
-    renderer.draw(toView(pr), pcam, Rp, tp, mirror, [0.80, 0.86, 0.95], 1.0);
+    renderer.draw(toView(pr), pcam, Rg, tp, mirror, [0.80, 0.86, 0.95], 1.0);
   }
   $('hud').textContent = hud.join('\n');
   $('iFps').textContent = `${state.fps.toFixed(1)} fps`;
@@ -935,6 +1195,7 @@ async function main() {
     $('overlay').classList.add('hidden');
     $('btnCam').disabled = false; $('btnSample').disabled = false;
     applyToggles();
+    buildPanel();
     // idle 3D head before a source is started
     stage.style.setProperty('--ar', '16/9'); stage.style.setProperty('--arn', String(16 / 9));
     state.w = 1280; state.h = 720; fit.setCamera(1280, 720);

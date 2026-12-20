@@ -10,6 +10,12 @@ Live webcam face tracking in the browser with Google's
 - 3D head pose and live eye/mouth expressions, fitted to the GNM Head model
 - The fitted GNM head drawn in 3D next to the video, or on top of your face
 - Everything runs locally in your browser; no video is uploaded
+- **Manipulate the face** panel (like GNM's parametric explorer): sliders for
+  head shape, 22 named expressions (blinks, brows, jaw, smile, pucker, tongue,
+  pupils…) and neck/head/eye rotations. Each tab can follow the tracking
+  (**Tracked**), add the sliders on top of it (**Add**) or replace it
+  (**Override**). Plus **Exaggerate tracked** (×0–3) and **Freeze tracked face**.
+  The manipulated face is what's drawn and what's sent to other apps.
 - **Send to apps:** stream head pose and 68 OpenXR blendshapes to other
   programs as OSC (FaceOSC-compatible) or JSON over UDP, through the small
   relay in `relay/gnm_relay.py`
@@ -47,6 +53,7 @@ for each of the 68 blendshapes, `/gnm/blendshapes` (all 68) and `/gnm/names`.
 | `coi-sw.js` | Service worker that enables multi-threading on GitHub Pages |
 | `models/` | GNM landmark model and the GNM Head converted for the web |
 | `lib/` | LiteRT.js runtime |
+| `models/openxr_to_pca.bin` | GNM's blendshape → expression matrix used by the panel |
 | `relay/gnm_relay.py` | WebSocket → OSC / UDP relay for **Send to apps** |
 
 GNM and LiteRT.js are © Google, Apache 2.0 — see `NOTICE.md` and `LICENSE`.
