@@ -12,7 +12,9 @@ const ROI = 448;
 const NO_FACE_SIGMA = 0.05;       // median normalised sigma above this = no face
 const EXPAND = 0.2;               // ROI expansion factor (from model metadata)
 const CALIB_FRAMES = 60;
-const EXPR_REG = 3e-5, ID_REG = 3e-5, DAMP = 1e-5;
+const EXPR_REG = 3e-5, ID_REG = 3e-5;
+const DAMP = Number(params.get('damp')) || 3e-4;   // ties expressions to the previous frame
+const HOLD_MS = 400;              // keep showing the last pose this long when a frame drops
 
 // --------------------------------------------------------------------------
 // Loading
@@ -245,7 +247,16 @@ const tracker = {
     if (!(pred.medSigma < NO_FACE_SIGMA)) { this.roi = null; return null; }
     const b = bbox(pred.pts);
     if (b[2] - b[0] < 8) { this.roi = null; return null; }
-    this.roi = squareRoi(...b, EXPAND);
+    const next = squareRoi(...b, EXPAND), cur = this.roi;
+    // Small ROI moves are mostly landmark noise: damp them so the crop (and
+    // with it the landmarks) doesn't shiver; follow big moves immediately.
+    const move = Math.hypot(next.x + next.size / 2 - cur.x - cur.size / 2, next.y + next.size / 2 - cur.y - cur.size / 2) / cur.size;
+    const grow = Math.abs(next.size / cur.size - 1);
+    if (move < 0.06 && grow < 0.08) {
+      const k = 0.35;
+      next.x = cur.x + (next.x - cur.x) * k; next.y = cur.y + (next.y - cur.y) * k; next.size = cur.size + (next.size - cur.size) * k;
+    }
+    this.roi = next;
     return pred;
   },
 };
@@ -411,7 +422,7 @@ const fit = {
       this.solveShape(obs, faceScale, calibrating);
       if (calibrating) {
         this.calib++;
-        if (this.calib % 10 === 0 || this.calib === CALIB_FRAMES) renderer.setIdentity(this.alpha);
+        if (this.calib % 2 === 0 || this.calib === CALIB_FRAMES) renderer.setIdentity(this.alpha);
       }
       this.solvePose(obs, this.points(), 2, faceScale);
     }
@@ -444,12 +455,6 @@ function rodrigues(w) {
   const K = [0, -k[2], k[1], k[2], 0, -k[0], -k[1], k[0], 0];
   const K2 = matmul3(K, K);
   return [0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => (i % 4 === 0 ? 1 : 0) + s * K[i] + c * K2[i]);
-}
-function rotToVec(R) {   // rotation matrix -> axis-angle (for smoothing)
-  const c = Math.max(-1, Math.min(1, (R[0] + R[4] + R[8] - 1) / 2)), th = Math.acos(c);
-  if (th < 1e-9) return [0, 0, 0];
-  const k = th / (2 * Math.sin(th));
-  return [(R[7] - R[5]) * k, (R[2] - R[6]) * k, (R[3] - R[1]) * k];
 }
 function solveDense(A, b, n) {
   const M = Float64Array.from(A), x = Float64Array.from(b);
@@ -501,6 +506,42 @@ function eulerDeg(R) {
   const sy = Math.hypot(r[0], r[3]);
   return {yaw: (Math.atan2(-r[6], sy) * 180) / Math.PI, pitch: (Math.atan2(r[7], r[8]) * 180) / Math.PI,
           roll: (Math.atan2(r[3], r[0]) * 180) / Math.PI};
+}
+
+// Rotation <-> unit quaternion [w, x, y, z]. Smoothing rotations as axis-angle
+// breaks for a face looking at the camera (a ~180 deg rotation): the vector
+// flips sign between frames and averaging it spins the head around.
+function rotToQuat(R) {
+  const t = R[0] + R[4] + R[8];
+  let w, x, y, z;
+  if (t > 0) { const s = Math.sqrt(t + 1) * 2; w = s / 4; x = (R[7] - R[5]) / s; y = (R[2] - R[6]) / s; z = (R[3] - R[1]) / s; }
+  else if (R[0] > R[4] && R[0] > R[8]) { const s = Math.sqrt(1 + R[0] - R[4] - R[8]) * 2; w = (R[7] - R[5]) / s; x = s / 4; y = (R[1] + R[3]) / s; z = (R[2] + R[6]) / s; }
+  else if (R[4] > R[8]) { const s = Math.sqrt(1 + R[4] - R[0] - R[8]) * 2; w = (R[2] - R[6]) / s; x = (R[1] + R[3]) / s; y = s / 4; z = (R[5] + R[7]) / s; }
+  else { const s = Math.sqrt(1 + R[8] - R[0] - R[4]) * 2; w = (R[3] - R[1]) / s; x = (R[2] + R[6]) / s; y = (R[5] + R[7]) / s; z = s / 4; }
+  return [w, x, y, z];
+}
+function quatToRot([w, x, y, z]) {
+  const n = Math.hypot(w, x, y, z) || 1; w /= n; x /= n; y /= n; z /= n;
+  return [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+          2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+          2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)];
+}
+function quatToVec([w, x, y, z]) {   // stable axis-angle (for sending)
+  const s = Math.hypot(x, y, z);
+  if (s < 1e-12) return [0, 0, 0];
+  const a = 2 * Math.atan2(s, w);
+  return [x / s * a, y / s * a, z / s * a];
+}
+class RotSmoother {
+  constructor(minCutoff, beta) { this.f = new OneEuro(minCutoff, beta); this.prev = null; }
+  reset() { this.f.reset(); this.prev = null; }
+  filter(R, dt) {
+    let q = rotToQuat(R);
+    if (this.prev && q[0] * this.prev[0] + q[1] * this.prev[1] + q[2] * this.prev[2] + q[3] * this.prev[3] < 0) q = q.map((v) => -v);
+    const out = Array.from(this.f.filter(q, dt));
+    const n = Math.hypot(...out); this.prev = out.map((v) => v / n);
+    return quatToRot(this.prev);
+  }
 }
 
 class OneEuro {   // smooth when still, responsive when moving
@@ -667,17 +708,21 @@ const renderer = {
 // UI + main loop
 // --------------------------------------------------------------------------
 const video = $('video'), lmCanvas = $('lmCanvas'), lmCtx = lmCanvas.getContext('2d');
+const frameCanvas = $('frameCanvas'), frameCtx = frameCanvas.getContext('2d');
+let capCanvas = null, capCtx = null;   // the frame being analysed (shown together with its results)
+const view = {R: null, t: null, e: null, pts: null, time: 0};   // last shown tracking state
+let pendingSend = null;
 const stage = $('stage');
 const state = {running: false, src: null, w: 0, h: 0, lastT: 0, fps: 0, stream: null};
-const stats = {frames: 0, tracked: 0, rms: [], poses: [], lmMs: [], fitMs: []};
+const stats = {frames: 0, tracked: 0, rms: [], poses: [], shown: [], exprShown: [], lmMs: [], fitMs: []};
 window.__gnm = {stats, fit, tracker, get sender() { return sender; }};
-const smoothExpr = new OneEuro(1.5, 0.8), smoothRot = new OneEuro(1.0, 0.3), smoothPos = new OneEuro(1.0, 0.3);
+const smoothExpr = new OneEuro(2.0, 0.25), smoothRot = new RotSmoother(1.2, 0.6), smoothPos = new OneEuro(1.2, 4.0);
 let lastPred = null;
 
 function applyToggles() {
   stage.classList.toggle('nopanel', !$('tPanel').checked);
   const m = $('tMirror').checked;
-  video.classList.toggle('mirror', m); lmCanvas.classList.toggle('mirror', m);
+  frameCanvas.classList.toggle('mirror', m); lmCanvas.classList.toggle('mirror', m);
 }
 for (const id of ['tPanel', 'tMirror']) $(id).addEventListener('change', applyToggles);
 $('btnCalib').onclick = () => fit.recalibrate();
@@ -705,6 +750,9 @@ async function startSource(kind, deviceId) {
   state.w = video.videoWidth; state.h = video.videoHeight;
   stage.style.setProperty('--ar', `${state.w}/${state.h}`); stage.style.setProperty('--arn', String(state.w / state.h));
   lmCanvas.width = state.w; lmCanvas.height = state.h;
+  frameCanvas.width = state.w; frameCanvas.height = state.h;
+  capCanvas = new OffscreenCanvas(state.w, state.h); capCtx = capCanvas.getContext('2d', {willReadFrequently: false});
+  view.time = 0;
   fit.setCamera(state.w, state.h); fit.reset(); tracker.roi = null;
   smoothExpr.reset(); smoothRot.reset(); smoothPos.reset();
   $('btnCalib').disabled = false; $('btnShot').disabled = false;
@@ -732,42 +780,53 @@ function showError(msg) {
   document.querySelector('.progress').style.display = 'none';
 }
 
+function nextFrame() {
+  // Wait for a new camera/video frame (don't re-analyse the same picture).
+  if ('requestVideoFrameCallback' in video) return new Promise((r) => video.requestVideoFrameCallback(() => r()));
+  return new Promise((r) => requestAnimationFrame(() => r()));
+}
+
 async function loop() {
   while (state.running) {
     if (video.readyState < 2 || video.paused) { await new Promise((r) => requestAnimationFrame(r)); continue; }
+    if (pendingSend) { await pendingSend; pendingSend = null; }   // one model run at a time
     const t0 = performance.now();
     const dt = state.lastT ? (t0 - state.lastT) / 1000 : 1 / 30;
     state.lastT = t0;
     state.fps = state.fps ? 0.9 * state.fps + 0.1 / Math.max(dt, 1e-3) : 1 / Math.max(dt, 1e-3);
+    capCtx.drawImage(video, 0, 0, state.w, state.h);
     let pred = null, lmMs = 0, fitMs = 0, ok = false;
     try {
-      pred = await tracker.step(video, state.w, state.h);
+      pred = await tracker.step(capCanvas, state.w, state.h);
       lmMs = performance.now() - t0;
       if (pred) {
         const t1 = performance.now();
         ok = fit.step(pred.pts, $('tExpr').checked);
         fitMs = performance.now() - t1;
         if (!ok) tracker.roi = null;
-      } else fit.reset();
+      }
     } catch (e) { console.error(e); showError(String(e.stack || e)); state.running = false; break; }
     stats.frames++;
+    const holding = !ok && view.R && performance.now() - view.time < HOLD_MS;
     if (ok) {
       stats.tracked++;
-      const rms = fit.rms(pred.pts);
-      stats.rms.push(rms);
+      stats.rms.push(fit.rms(pred.pts));
       const e = eulerDeg(fit.R);
       stats.poses.push([e.yaw, e.pitch, e.roll]);
       stats.lmMs.push(lmMs); stats.fitMs.push(fitMs);
-    } else { smoothExpr.reset(); smoothRot.reset(); smoothPos.reset(); }
+    } else if (!holding) {
+      // lost for a while: start over (keep the learned head shape)
+      fit.reset(); smoothExpr.reset(); smoothRot.reset(); smoothPos.reset(); view.R = null;
+    }
     lastPred = ok ? pred : null;
-    draw(dt, ok, lmMs, fitMs);
-    // let the browser breathe / paint
-    await new Promise((r) => setTimeout(r, 0));
+    draw(dt, ok, lmMs, fitMs, holding);
+    await nextFrame();
   }
 }
 
-function draw(dt, ok, lmMs, fitMs) {
+function draw(dt, ok, lmMs, fitMs, holding = false) {
   const mirror = $('tMirror').checked;
+  if (capCanvas) frameCtx.drawImage(capCanvas, 0, 0);
   lmCtx.clearRect(0, 0, state.w, state.h);
   const dpr = renderer.resize();
   renderer.clear();
@@ -777,32 +836,37 @@ function draw(dt, ok, lmMs, fitMs) {
   let R = null, t = null;
   if (ok) {
     const e = smoothExpr.filter(fit.beta, dt);
-    const rv = smoothRot.filter(rotToVec(fit.R), dt), tv = smoothPos.filter(fit.t, dt);
-    R = rodrigues(Array.from(rv)); t = Array.from(tv);
+    R = smoothRot.filter(fit.R, dt); t = Array.from(smoothPos.filter(fit.t, dt));
+    view.R = R; view.t = t; view.e = Float64Array.from(e); view.pts = lastPred.pts; view.time = performance.now();
     renderer.setExpression($('tExpr').checked ? e : null);
     const eu = eulerDeg(R);
+    stats.shown.push([eu.yaw, eu.pitch, eu.roll]);
+    stats.exprShown.push(Array.from(e.slice(200, 210)));
     if (sender.enabled && sender.mapper) {
       const [bx0, by0, bx1, by1] = bbox(lastPred.pts);
       const msg = {t: Date.now() / 1000, found: true, yaw: eu.yaw, pitch: eu.pitch, roll: eu.roll,
-        rvec: rotToVec(R), tvec: t, confidence: 1 / (1 + lastPred.medSigma),
+        rvec: quatToVec(rotToQuat(R)), quat: rotToQuat(R), tvec: t, confidence: 1 / (1 + lastPred.medSigma),
         face: {x: (bx0 + bx1) / 2, y: (by0 + by1) / 2, w: bx1 - bx0, h: by1 - by0, scale: (bx1 - bx0) / (0.25 * state.w)},
         image: {w: state.w, h: state.h}};
       const exprForBs = $('tExpr').checked ? Float64Array.from(e) : new Float64Array(H.NE);
-      sender.blendshapes(exprForBs).then((bs) => { msg.blendshapes = bs; sender.send(msg); showBlendshapes(bs); })
+      pendingSend = sender.blendshapes(exprForBs).then((bs) => { msg.blendshapes = bs; sender.send(msg); showBlendshapes(bs); })
         .catch((err) => console.warn('blendshape mapping failed', err));
     }
     $('iPose').textContent = `yaw ${eu.yaw.toFixed(0)}°  pitch ${eu.pitch.toFixed(0)}°  roll ${eu.roll.toFixed(0)}°`;
     hud.push(`yaw ${fmt(eu.yaw)}  pitch ${fmt(eu.pitch)}  roll ${fmt(eu.roll)}`);
     if ($('tExpr').checked && fit.calib < CALIB_FRAMES) hud.push(`learning your face ${fit.calib}/${CALIB_FRAMES} – look at the camera`);
     if ($('tLandmarks').checked) drawLandmarks(lastPred.pts, R, t);
+  } else if (holding) {
+    R = view.R; t = view.t;   // brief dropout: keep showing the last pose
+    hud.push('…');
   } else {
-    if (sender.enabled && state.stream !== undefined) sender.send({t: Date.now() / 1000, found: false});
+    if (sender.enabled && (state.stream || video.src)) sender.send({t: Date.now() / 1000, found: false});
     hud.push(video.src.endsWith('sample.mp4') || state.stream ? 'looking for a face…' : '');
     renderer.setExpression(null);
     $('iPose').textContent = '–';
   }
   const cam = {f: fit.K.f, cx: fit.K.cx, cy: fit.K.cy, W: state.w, H: state.h};
-  if (ok && $('tMesh').checked) renderer.draw(toView(vr), cam, R, t, mirror, [1.0, 0.78, 0.36], 0.72);
+  if ((ok || holding) && $('tMesh').checked) renderer.draw(toView(vr), cam, R, t, mirror, [1.0, 0.78, 0.36], 0.72);
   if ($('tPanel').checked) {
     const Rp = R || [1, 0, 0, 0, -1, 0, 0, 0, -1];
     const dist = 2.3 * H.meta.units_extent;
@@ -849,8 +913,8 @@ function saveImage() {
   const vx = (vr.left - sr.left) * dpr, vy = (vr.top - sr.top) * dpr, vw = vr.width * dpr, vh = vr.height * dpr;
   g.fillStyle = '#0b0d10'; g.fillRect(0, 0, out.width, out.height);
   g.save();
-  if ($('tMirror').checked) { g.translate(vx + vw, vy); g.scale(-1, 1); g.drawImage(video, 0, 0, vw, vh); g.drawImage(lmCanvas, 0, 0, vw, vh); }
-  else { g.drawImage(video, vx, vy, vw, vh); g.drawImage(lmCanvas, vx, vy, vw, vh); }
+  if ($('tMirror').checked) { g.translate(vx + vw, vy); g.scale(-1, 1); g.drawImage(frameCanvas, 0, 0, vw, vh); g.drawImage(lmCanvas, 0, 0, vw, vh); }
+  else { g.drawImage(frameCanvas, vx, vy, vw, vh); g.drawImage(lmCanvas, vx, vy, vw, vh); }
   g.restore();
   g.drawImage(gl, 0, 0);
   const a = document.createElement('a');
