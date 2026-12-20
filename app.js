@@ -140,7 +140,14 @@ const sender = {
     let ws;
     try { ws = new WebSocket(this.url); } catch (e) { this.setStatus('off', 'relay not found'); this.schedule(); return; }
     this.ws = ws;
-    ws.onopen = () => this.setStatus('ok', 'connected');
+    ws.onopen = () => { this.setStatus('ok', 'connected'); this.pushedSaved = false; };
+    ws.onmessage = (ev) => {   // the relay reports its outputs
+      let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.type !== 'config') return;
+      const saved = outputs.load();
+      if (saved && !this.pushedSaved) { this.pushedSaved = true; this.sendConfig(saved); return; }
+      outputs.fill(m.config); outputs.status(m.outputs, true);
+    };
     ws.onclose = () => { if (this.ws === ws) this.ws = null; if (this.enabled) { this.setStatus('off', 'relay not running'); this.schedule(); } };
     ws.onerror = () => {};
   },
@@ -172,7 +179,54 @@ const sender = {
     return bs;
   },
   send(msg) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(msg)); },
+  sendConfig(cfg) { if (this.ws && this.ws.readyState === 1) { this.ws.send(JSON.stringify({type: 'config', config: cfg})); return true; } return false; },
 };
+
+// Outputs menu: settings for the relay (saved in this browser)
+const outputs = {
+  KEY: 'gnm-face-tracker-outputs',
+  fields() { return document.querySelectorAll('#outMenu [data-k]'); },
+  read() {
+    const cfg = {};
+    for (const el of this.fields()) {
+      const [g, k] = el.dataset.k.split('.');
+      cfg[g] = cfg[g] || {};
+      cfg[g][k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? Number(el.value) : el.value.trim();
+    }
+    return cfg;
+  },
+  fill(cfg) {
+    for (const el of this.fields()) {
+      const [g, k] = el.dataset.k.split('.'); const v = cfg?.[g]?.[k];
+      if (v === undefined) continue;
+      if (el.type === 'checkbox') el.checked = !!v; else el.value = v;
+    }
+  },
+  load() { try { return JSON.parse(localStorage.getItem(this.KEY) || 'null'); } catch { return null; } },
+  save(cfg) { try { localStorage.setItem(this.KEY, JSON.stringify(cfg)); } catch {} },
+  status(lines, ok) { const el = $('outStatus'); el.textContent = Array.isArray(lines) ? lines.join('\n') : lines; el.classList.toggle('ok', !!ok); },
+  apply() {
+    const cfg = this.read();
+    this.save(cfg);
+    if (!sender.sendConfig(cfg)) this.status('Saved. It will be applied when the relay is connected (tick Send to apps).', false);
+  },
+  init() {
+    const DEFAULTS = {livelink: {on: true, host: '127.0.0.1', port: 11111, subject: 'MaxRandomFace', fps: 30},
+      feature: {on: true, host: '127.0.0.1', port: 8339, style: 'max', prefix: '/feature'},
+      osc: {on: true, host: '127.0.0.1', port: 8338, faceosc: true, gnm: true},
+      udp: {on: false, host: '127.0.0.1', port: 9000}, invert: {yaw: false, pitch: false, roll: false}};
+    this.fill(DEFAULTS); const saved = this.load(); if (saved) this.fill(saved);
+    let timer = null;
+    for (const el of this.fields()) el.addEventListener(el.tagName === 'INPUT' && el.type !== 'checkbox' ? 'input' : 'change', () => {
+      if (el.dataset.k === 'feature.style') { const pre = document.querySelector('[data-k="feature.prefix"]'); pre.value = el.value === 'max' ? '/feature' : '/arkit'; }
+      clearTimeout(timer); timer = setTimeout(() => this.apply(), 400);
+    });
+    $('btnOut').onclick = (e) => { e.stopPropagation(); $('outMenu').hidden = !$('outMenu').hidden; };
+    $('outMenu').addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', () => { $('outMenu').hidden = true; });
+  },
+};
+outputs.init();
 $('tSend').addEventListener('change', () => sender.toggle());
 function showBlendshapes(bs) {
   const box = $('bsBox');

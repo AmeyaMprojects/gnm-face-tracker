@@ -37,7 +37,9 @@ python3 relay/gnm_relay.py --udp 127.0.0.1:9000   # also JSON over UDP
 python3 relay/gnm_relay.py --osc 192.168.1.50:8000   # OSC to another device
 ```
 
-Then tick **Send to apps** on the page.
+Then tick **Send to apps** on the page. Use the **Outputs ▾** menu to switch each
+output on/off and set its host, port, Live Link subject, OSC address style and
+rotation directions; the relay applies changes live and the page remembers them.
 
 **Unreal Engine:** the relay sends Live Link Face packets (61 ARKit channels:
 52 blendshapes + head yaw/pitch/roll + eye yaw/pitch/roll, rotations in

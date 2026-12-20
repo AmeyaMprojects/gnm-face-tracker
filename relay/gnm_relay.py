@@ -64,6 +64,7 @@ import base64
 import hashlib
 import json
 import math
+import re
 import socket
 import struct
 import sys
@@ -219,63 +220,114 @@ def livelink_packet(values: list[float], subject: str, frame_no: int, fps: int) 
           + struct.pack('>B', len(values)) + struct.pack('>' + 'f' * len(values), *values))
 
 
-class LiveLinkSender:
-  def __init__(self, target, subject, fps, feature_osc, signs):
+class Relay:
+  """All outputs, driven by one settings dict that the web page can change."""
+
+  def __init__(self, cfg: dict):
+    self.cfg = cfg
     self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    self.target, self.subject, self.fps = target, subject, fps
-    self.feature_osc, self.signs = feature_osc, signs
     self.values = [0.0] * len(ARKIT_CHANNELS)
     self.frame_no = 0
-
-  def update(self, frame: dict):
-    if frame.get('found'):
-      self.values = arkit_values(frame, self.signs)
-    # when the face is lost the last values are held, like the Max patch
-    if self.feature_osc:
-      for n, v in zip(ARKIT_CHANNELS, self.values):
-        try: self.sock.sendto(osc_message('/feature', n, float(v)), self.feature_osc)
-        except OSError: pass
-
-  async def run(self):
-    period = 1.0 / self.fps
-    while True:
-      self.frame_no += 1
-      try: self.sock.sendto(livelink_packet(self.values, self.subject, self.frame_no, self.fps), self.target)
-      except OSError: pass
-      await asyncio.sleep(period)
-
-
-class Outputs:
-  def __init__(self, osc_targets, udp_targets):
-    self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    self.osc = osc_targets
-    self.udp = udp_targets
     self.last_names = 0.0
 
-  def send(self, raw: str, frame: dict):
-    for addr in self.udp:
-      try: self.sock.sendto(raw.encode(), addr)
-      except OSError: pass
-    if not self.osc:
-      return
-    msgs = faceosc_messages(frame)
+  def _send(self, data: bytes, host: str, port: int):
+    try: self.sock.sendto(data, (host, port))
+    except (OSError, socket.gaierror): pass
+
+  def signs(self):
+    inv = self.cfg['invert']
+    return (-1 if inv['yaw'] else 1, -1 if inv['pitch'] else 1, -1 if inv['roll'] else 1)
+
+  def frame(self, raw: str, frame: dict):
+    c = self.cfg
+    if c['udp']['on']:
+      self._send(raw.encode(), c['udp']['host'], c['udp']['port'])
     if frame.get('found'):
-      msgs.append(osc_message('/gnm/pose', float(frame['yaw']), float(frame['pitch']), float(frame['roll'])))
-      if frame.get('tvec'):
-        msgs.append(osc_message('/gnm/position', *[float(v) for v in frame['tvec']]))
-      bs = frame.get('blendshapes')
-      if bs:
-        names = list(bs.keys())
-        if time.time() - self.last_names > 1.0:
-          msgs.append(osc_message('/gnm/names', *names)); self.last_names = time.time()
-        msgs.append(osc_message('/gnm/blendshapes', *[float(bs[n]) for n in names]))
-        msgs += [osc_message(f'/gnm/blendshape/{n}', float(bs[n])) for n in names]
-    # Send as individual messages (most receivers, incl. FaceOSC clients,
-    # handle these more reliably than large bundles).
-    for addr in self.osc:
-      for m in msgs:
-        try: self.sock.sendto(m, addr)
-        except OSError: pass
+      self.values = arkit_values(frame, self.signs())
+    # (when the face is lost the last values are held, like the Max patch)
+    f = c['feature']
+    if f['on']:
+      for n, v in zip(ARKIT_CHANNELS, self.values):
+        msg = osc_message(f['prefix'], n, float(v)) if f['style'] == 'max' else osc_message(f"{f['prefix']}/{n}", float(v))
+        self._send(msg, f['host'], f['port'])
+    o = c['osc']
+    if o['on']:
+      msgs = faceosc_messages(frame) if o['faceosc'] else []
+      if o['gnm'] and frame.get('found'):
+        msgs.append(osc_message('/gnm/pose', float(frame['yaw']), float(frame['pitch']), float(frame['roll'])))
+        if frame.get('tvec'):
+          msgs.append(osc_message('/gnm/position', *[float(v) for v in frame['tvec']]))
+        bs = frame.get('blendshapes')
+        if bs:
+          names = list(bs.keys())
+          if time.time() - self.last_names > 1.0:
+            msgs.append(osc_message('/gnm/names', *names)); self.last_names = time.time()
+          msgs.append(osc_message('/gnm/blendshapes', *[float(bs[n]) for n in names]))
+          msgs += [osc_message(f'/gnm/blendshape/{n}', float(bs[n])) for n in names]
+      for m in msgs:   # individual messages: most receivers prefer them to bundles
+        self._send(m, o['host'], o['port'])
+
+  async def livelink_loop(self):
+    while True:
+      ll = self.cfg['livelink']
+      if ll['on']:
+        self.frame_no += 1
+        self._send(livelink_packet(self.values, ll['subject'], self.frame_no, ll['fps']), ll['host'], ll['port'])
+      await asyncio.sleep(1.0 / ll['fps'])
+
+  def describe(self) -> list[str]:
+    c, out = self.cfg, []
+    if c['livelink']['on']:
+      ll = c['livelink']; out.append(f"Unreal Live Link Face -> {ll['host']}:{ll['port']}  subject \"{ll['subject']}\"  {ll['fps']} fps")
+    if c['feature']['on']:
+      f = c['feature']
+      form = f"{f['prefix']} <Name> <value>" if f['style'] == 'max' else f"{f['prefix']}/<Name> <value>"
+      out.append(f"ARKit OSC ({form}) -> {f['host']}:{f['port']}")
+    if c['osc']['on']:
+      o = c['osc']; kinds = ' + '.join(k for k, on in (('FaceOSC', o['faceosc']), ('GNM', o['gnm'])) if on) or 'nothing'
+      out.append(f"OSC ({kinds}) -> {o['host']}:{o['port']}")
+    if c['udp']['on']:
+      out.append(f"JSON over UDP -> {c['udp']['host']}:{c['udp']['port']}")
+    inv = [k for k, on in c['invert'].items() if on]
+    if inv: out.append('inverted: ' + ', '.join(inv))
+    return out or ['(all outputs off)']
+
+
+_HOST_RE = re.compile(r'^[A-Za-z0-9.\-:]{1,253}$')
+
+
+def merge_config(cfg: dict, new: dict) -> dict:
+  """Applies settings sent by the page, checking every value."""
+  def host(v, old): return v if isinstance(v, str) and _HOST_RE.match(v) else old
+  def port(v, old):
+    try: v = int(v)
+    except (TypeError, ValueError): return old
+    return v if 1 <= v <= 65535 else old
+  out = json.loads(json.dumps(cfg))
+  for key in ('livelink', 'feature', 'osc', 'udp'):
+    src = new.get(key)
+    if not isinstance(src, dict): continue
+    dst = out[key]
+    if 'on' in src: dst['on'] = bool(src['on'])
+    if 'host' in src: dst['host'] = host(src['host'], dst['host'])
+    if 'port' in src: dst['port'] = port(src['port'], dst['port'])
+  ll, nl = out['livelink'], new.get('livelink') or {}
+  if 'subject' in nl: ll['subject'] = re.sub(r'[^A-Za-z0-9_-]', '_', str(nl['subject']))[:64] or ll['subject']
+  if 'fps' in nl:
+    try: ll['fps'] = max(1, min(120, int(nl['fps'])))
+    except (TypeError, ValueError): pass
+  f, nf = out['feature'], new.get('feature') or {}
+  if nf.get('style') in ('max', 'channels'): f['style'] = nf['style']
+  if 'prefix' in nf:
+    pre = '/' + re.sub(r'[^A-Za-z0-9_/\-]', '', str(nf['prefix'])).strip('/')
+    f['prefix'] = pre if pre != '/' else f['prefix']
+  o, no = out['osc'], new.get('osc') or {}
+  for k in ('faceosc', 'gnm'):
+    if k in no: o[k] = bool(no[k])
+  ni = new.get('invert') or {}
+  for k in ('yaw', 'pitch', 'roll'):
+    if k in ni: out['invert'][k] = bool(ni[k])
+  return out
 
 
 # --------------------------------------------------------------------------
@@ -285,13 +337,37 @@ class Outputs:
 GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 
-async def ws_handshake(reader, writer) -> bool:
+def ws_text_frame(text: str) -> bytes:
+  data = text.encode()
+  n = len(data)
+  head = bytes([0x81, n]) if n < 126 else (bytes([0x81, 126]) + struct.pack('>H', n) if n < 65536 else bytes([0x81, 127]) + struct.pack('>Q', n))
+  return head + data
+
+
+DEFAULT_ORIGINS = ('https://pdaa.github.io',)
+
+
+def origin_allowed(origin: str | None, extra) -> bool:
+  """Only the GNM Face Tracker page (and local pages) may connect."""
+  if not origin:
+    return True   # non-browser clients
+  if origin in DEFAULT_ORIGINS or origin in extra or origin == 'null':
+    return True
+  return bool(re.match(r'^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$', origin))
+
+
+async def ws_handshake(reader, writer, extra_origins=()) -> bool:
   request = await reader.readuntil(b'\r\n\r\n')
   headers = {}
   for line in request.decode('latin1').split('\r\n')[1:]:
     if ':' in line:
       k, v = line.split(':', 1)
       headers[k.strip().lower()] = v.strip()
+  if not origin_allowed(headers.get('origin'), extra_origins):
+    print(f"\nrefused a connection from {headers.get('origin')} (use --allow-origin to permit it)", flush=True)
+    writer.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n')
+    await writer.drain()
+    return False
   key = headers.get('sec-websocket-key')
   if not key or 'websocket' not in headers.get('upgrade', '').lower():
     writer.write(b'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n')
@@ -335,48 +411,76 @@ def parse_target(s: str):
 
 
 def main():
-  p = argparse.ArgumentParser(description='GNM Face Tracker relay (WebSocket -> OSC / UDP).')
-  p.add_argument('--osc', action='append', default=None, metavar='HOST:PORT')
-  p.add_argument('--no-osc', action='store_true')
-  p.add_argument('--udp', action='append', default=[], metavar='HOST:PORT')
+  p = argparse.ArgumentParser(description='GNM Face Tracker relay (WebSocket -> Unreal Live Link / OSC / UDP). '
+                                          'All outputs can also be set from the web page (Outputs menu).')
   p.add_argument('--ws-port', type=int, default=9980)
   p.add_argument('--quiet', action='store_true')
   p.add_argument('--livelink', default='127.0.0.1:11111', metavar='HOST:PORT')
   p.add_argument('--no-livelink', action='store_true')
   p.add_argument('--subject', default='MaxRandomFace')
   p.add_argument('--livelink-fps', type=int, default=30)
-  p.add_argument('--feature-osc', default='127.0.0.1:8339', metavar='HOST:PORT')
+  p.add_argument('--feature-osc', default='127.0.0.1:8339', metavar='HOST:PORT', help='ARKit-named OSC (default /feature <Name> <value>)')
   p.add_argument('--no-feature-osc', action='store_true')
+  p.add_argument('--osc', default='127.0.0.1:8338', metavar='HOST:PORT', help='FaceOSC + GNM OSC')
+  p.add_argument('--no-osc', action='store_true')
+  p.add_argument('--udp', default=None, metavar='HOST:PORT', help='JSON over UDP (off unless given)')
   p.add_argument('--invert-yaw', action='store_true')
   p.add_argument('--invert-pitch', action='store_true')
   p.add_argument('--invert-roll', action='store_true')
+  p.add_argument('--allow-origin', action='append', default=[], metavar='URL',
+                 help='Extra web page origin allowed to connect (default: pdaa.github.io and local pages)')
   a = p.parse_args()
-  livelink = None
-  if not a.no_livelink:
-    import re
-    subject = re.sub(r'[^A-Za-z0-9_-]', '_', a.subject) or 'MaxRandomFace'
-    signs = (-1 if a.invert_yaw else 1, -1 if a.invert_pitch else 1, -1 if a.invert_roll else 1)
-    livelink = LiveLinkSender(parse_target(a.livelink), subject, max(1, min(120, a.livelink_fps)),
-                              None if a.no_feature_osc else parse_target(a.feature_osc), signs)
-  osc = [] if a.no_osc else [parse_target(t) for t in (a.osc or ['127.0.0.1:8338'])]
-  udp = [parse_target(t) for t in a.udp]
-  out = Outputs(osc, udp)
-  stats = {'n': 0, 't': time.time(), 'clients': 0}
+
+  def tgt(s, default):
+    h, pt = parse_target(s or default)
+    return h, pt
+  llh, llp = tgt(a.livelink, '127.0.0.1:11111')
+  fh, fp = tgt(a.feature_osc, '127.0.0.1:8339')
+  oh, op = tgt(a.osc, '127.0.0.1:8338')
+  uh, up = tgt(a.udp, '127.0.0.1:9000')
+  cfg = merge_config({
+      'livelink': {'on': True, 'host': '127.0.0.1', 'port': 11111, 'subject': 'MaxRandomFace', 'fps': 30},
+      'feature': {'on': True, 'host': '127.0.0.1', 'port': 8339, 'style': 'max', 'prefix': '/feature'},
+      'osc': {'on': True, 'host': '127.0.0.1', 'port': 8338, 'faceosc': True, 'gnm': True},
+      'udp': {'on': False, 'host': '127.0.0.1', 'port': 9000},
+      'invert': {'yaw': False, 'pitch': False, 'roll': False},
+  }, {
+      'livelink': {'on': not a.no_livelink, 'host': llh, 'port': llp, 'subject': a.subject, 'fps': a.livelink_fps},
+      'feature': {'on': not a.no_feature_osc, 'host': fh, 'port': fp},
+      'osc': {'on': not a.no_osc, 'host': oh, 'port': op},
+      'udp': {'on': bool(a.udp), 'host': uh, 'port': up},
+      'invert': {'yaw': a.invert_yaw, 'pitch': a.invert_pitch, 'roll': a.invert_roll},
+  })
+  relay = Relay(cfg)
+  stats = {'n': 0, 't': time.time()}
+
+  def show_outputs(title):
+    print(f'\n{title}')
+    for line in relay.describe(): print('  ' + line)
+    sys.stdout.flush()
 
   async def handle(reader, writer):
     peer = writer.get_extra_info('peername')
+    connected = False
     try:
-      if not await ws_handshake(reader, writer):
+      if not await ws_handshake(reader, writer, a.allow_origin):
         return
-      stats['clients'] += 1
+      connected = True
       print(f'\nweb page connected ({peer[0]})', flush=True)
+      writer.write(ws_text_frame(json.dumps({'type': 'config', 'config': relay.cfg, 'outputs': relay.describe()})))
+      await writer.drain()
       async for raw in ws_frames(reader, writer):
         try:
           frame = json.loads(raw)
         except json.JSONDecodeError:
           continue
-        out.send(raw, frame)
-        if livelink: livelink.update(frame)
+        if frame.get('type') == 'config':
+          relay.cfg = merge_config(relay.cfg, frame.get('config') or {})
+          show_outputs('outputs changed from the web page:')
+          writer.write(ws_text_frame(json.dumps({'type': 'config', 'config': relay.cfg, 'outputs': relay.describe()})))
+          await writer.drain()
+          continue
+        relay.frame(raw, frame)
         stats['n'] += 1
         now = time.time()
         if not a.quiet and now - stats['t'] > 0.5:
@@ -391,24 +495,18 @@ def main():
     except (asyncio.IncompleteReadError, ConnectionError, asyncio.LimitOverrunError):
       pass
     finally:
-      if stats['clients']:
-        stats['clients'] -= 1
-      print('\nweb page disconnected', flush=True)
+      if connected:
+        print('\nweb page disconnected', flush=True)
       writer.close()
 
   async def serve():
     server = await asyncio.start_server(handle, '127.0.0.1', a.ws_port)
     print('GNM Face Tracker relay')
     print(f'  waiting for the web page on ws://localhost:{a.ws_port}')
-    for h, pt in osc: print(f'  sending OSC to {h}:{pt}')
-    for h, pt in udp: print(f'  sending JSON over UDP to {h}:{pt}')
-    if livelink:
-      print(f'  sending Unreal Live Link Face to {livelink.target[0]}:{livelink.target[1]} as subject "{livelink.subject}" ({livelink.fps} fps)')
-      if livelink.feature_osc: print(f'  sending /feature <ARKitName> <value> OSC to {livelink.feature_osc[0]}:{livelink.feature_osc[1]}')
+    show_outputs('outputs (change them in the web page\'s Outputs menu):')
     print('  press Ctrl+C to stop\n', flush=True)
     async with server:
-      if livelink:
-        asyncio.create_task(livelink.run())
+      asyncio.create_task(relay.livelink_loop())
       await server.serve_forever()
 
   try:
