@@ -10,12 +10,34 @@ Live webcam face tracking in the browser with Google's
 - 3D head pose and live eye/mouth expressions, fitted to the GNM Head model
 - The fitted GNM head drawn in 3D next to the video, or on top of your face
 - Everything runs locally in your browser; no video is uploaded
+- **Send to apps:** stream head pose and 68 OpenXR blendshapes to other
+  programs as OSC (FaceOSC-compatible) or JSON over UDP, through the small
+  relay in `relay/gnm_relay.py`
 
 Click **Start webcam** and allow camera access, or **Try sample video**.
 For the first couple of seconds, look straight at the camera with a neutral
 face while it learns your head shape (or press **Recalibrate face**).
 
 The first visit downloads about 60 MB of models; your browser caches them.
+
+## Sending to other apps (OSC / UDP)
+
+Browsers can't send OSC/UDP, so run the relay on your computer (Python 3, no
+installs):
+
+```
+python3 relay/gnm_relay.py                 # OSC to 127.0.0.1:8338 (FaceOSC's port)
+python3 relay/gnm_relay.py --udp 127.0.0.1:9000   # also JSON over UDP
+python3 relay/gnm_relay.py --osc 192.168.1.50:8000   # OSC to another device
+```
+
+Then tick **Send to apps** on the page. OSC addresses: FaceOSC's
+(`/found`, `/pose/position`, `/pose/scale`, `/pose/orientation`,
+`/gesture/mouth/width`, `/gesture/mouth/height`, `/gesture/eyebrow/left|right`,
+`/gesture/eye/left|right`, `/gesture/jaw`, `/gesture/nostrils`; gesture values
+are approximations derived from the blendshapes), plus `/gnm/pose`
+(yaw/pitch/roll °), `/gnm/position` (metres), `/gnm/blendshape/<name>` (0–1)
+for each of the 68 blendshapes, `/gnm/blendshapes` (all 68) and `/gnm/names`.
 
 ## Files
 
@@ -25,5 +47,6 @@ The first visit downloads about 60 MB of models; your browser caches them.
 | `coi-sw.js` | Service worker that enables multi-threading on GitHub Pages |
 | `models/` | GNM landmark model and the GNM Head converted for the web |
 | `lib/` | LiteRT.js runtime |
+| `relay/gnm_relay.py` | WebSocket → OSC / UDP relay for **Send to apps** |
 
 GNM and LiteRT.js are © Google, Apache 2.0 — see `NOTICE.md` and `LICENSE`.

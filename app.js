@@ -108,6 +108,76 @@ async function runModel(m, rgb) {
 }
 
 // --------------------------------------------------------------------------
+// Sending to other apps: OpenXR blendshapes + WebSocket to the local relay
+// --------------------------------------------------------------------------
+const sender = {
+  ws: null, mapper: null, names: null, loading: null, retry: null,
+  url: params.get('relay') || 'ws://localhost:9980',
+  get enabled() { return $('tSend').checked; },
+  setStatus(cls, text) { const el = $('sendStatus'); el.className = `pill ${cls}`; el.textContent = text; },
+  async ensureMapper() {
+    if (this.mapper) return;
+    if (!this.loading) {
+      this.loading = (async () => {
+        this.setStatus('wait', 'loading…');
+        const [m, names] = await Promise.all([
+          loadAndCompile('./models/openxr_mapper.tflite', {accelerator: 'wasm'}),
+          fetch('models/openxr_names.json').then((r) => r.json())]);
+        this.mapper = m; this.names = names.names; this.inDim = names.input_dimension;
+      })();
+    }
+    await this.loading;
+  },
+  connect() {
+    if (!this.enabled || (this.ws && this.ws.readyState <= 1)) return;
+    this.setStatus('wait', 'connecting…');
+    let ws;
+    try { ws = new WebSocket(this.url); } catch (e) { this.setStatus('off', 'relay not found'); this.schedule(); return; }
+    this.ws = ws;
+    ws.onopen = () => this.setStatus('ok', 'connected');
+    ws.onclose = () => { if (this.ws === ws) this.ws = null; if (this.enabled) { this.setStatus('off', 'relay not running'); this.schedule(); } };
+    ws.onerror = () => {};
+  },
+  schedule() { clearTimeout(this.retry); this.retry = setTimeout(() => this.connect(), 2000); },
+  async toggle() {
+    if (this.enabled) {
+      try { await this.ensureMapper(); } catch (e) { console.error(e); this.setStatus('off', 'mapper failed'); return; }
+      this.connect();
+      $('sendHelp').open = true;
+      $('bsBox').classList.add('on');
+    } else {
+      clearTimeout(this.retry);
+      if (this.ws) { const w = this.ws; this.ws = null; w.close(); }
+      this.setStatus('off', 'off');
+      $('bsBox').classList.remove('on');
+    }
+  },
+  async blendshapes(expr) {
+    const x = new Float32Array(this.inDim);
+    for (let i = 0; i < expr.length && i < x.length; i++) x[i] = expr[i];
+    const input = new Tensor(x, [1, this.inDim]);
+    const outs = await this.mapper.run([input]);
+    input.delete();
+    const w = await outs[0].moveTo('wasm');
+    const y = w.toTypedArray().slice();
+    w.delete(); outs[0].delete?.();
+    const bs = {};
+    this.names.forEach((n, i) => { bs[n] = Math.round(Math.max(0, Math.min(1, y[i])) * 1e4) / 1e4; });
+    return bs;
+  },
+  send(msg) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(msg)); },
+};
+$('tSend').addEventListener('change', () => sender.toggle());
+function showBlendshapes(bs) {
+  const box = $('bsBox');
+  if (!box.firstChild) {
+    for (const n of Object.keys(bs)) { const d = document.createElement('div'); d.innerHTML = `<i></i><span>${n}</span>`; box.appendChild(d); }
+  }
+  let i = 0;
+  for (const n of Object.keys(bs)) { box.children[i++].firstChild.style.width = `${(bs[n] * 60).toFixed(0)}px`; }
+}
+
+// --------------------------------------------------------------------------
 // ROI handling (port of gnm.prediction ROI: square framing + expansion)
 // --------------------------------------------------------------------------
 function squareRoi(x0, y0, x1, y1, expand) {
@@ -600,7 +670,7 @@ const video = $('video'), lmCanvas = $('lmCanvas'), lmCtx = lmCanvas.getContext(
 const stage = $('stage');
 const state = {running: false, src: null, w: 0, h: 0, lastT: 0, fps: 0, stream: null};
 const stats = {frames: 0, tracked: 0, rms: [], poses: [], lmMs: [], fitMs: []};
-window.__gnm = {stats, fit, tracker};
+window.__gnm = {stats, fit, tracker, get sender() { return sender; }};
 const smoothExpr = new OneEuro(1.5, 0.8), smoothRot = new OneEuro(1.0, 0.3), smoothPos = new OneEuro(1.0, 0.3);
 let lastPred = null;
 
@@ -711,11 +781,22 @@ function draw(dt, ok, lmMs, fitMs) {
     R = rodrigues(Array.from(rv)); t = Array.from(tv);
     renderer.setExpression($('tExpr').checked ? e : null);
     const eu = eulerDeg(R);
+    if (sender.enabled && sender.mapper) {
+      const [bx0, by0, bx1, by1] = bbox(lastPred.pts);
+      const msg = {t: Date.now() / 1000, found: true, yaw: eu.yaw, pitch: eu.pitch, roll: eu.roll,
+        rvec: rotToVec(R), tvec: t, confidence: 1 / (1 + lastPred.medSigma),
+        face: {x: (bx0 + bx1) / 2, y: (by0 + by1) / 2, w: bx1 - bx0, h: by1 - by0, scale: (bx1 - bx0) / (0.25 * state.w)},
+        image: {w: state.w, h: state.h}};
+      const exprForBs = $('tExpr').checked ? Float64Array.from(e) : new Float64Array(H.NE);
+      sender.blendshapes(exprForBs).then((bs) => { msg.blendshapes = bs; sender.send(msg); showBlendshapes(bs); })
+        .catch((err) => console.warn('blendshape mapping failed', err));
+    }
     $('iPose').textContent = `yaw ${eu.yaw.toFixed(0)}°  pitch ${eu.pitch.toFixed(0)}°  roll ${eu.roll.toFixed(0)}°`;
     hud.push(`yaw ${fmt(eu.yaw)}  pitch ${fmt(eu.pitch)}  roll ${fmt(eu.roll)}`);
     if ($('tExpr').checked && fit.calib < CALIB_FRAMES) hud.push(`learning your face ${fit.calib}/${CALIB_FRAMES} – look at the camera`);
     if ($('tLandmarks').checked) drawLandmarks(lastPred.pts, R, t);
   } else {
+    if (sender.enabled && state.stream !== undefined) sender.send({t: Date.now() / 1000, found: false});
     hud.push(video.src.endsWith('sample.mp4') || state.stream ? 'looking for a face…' : '');
     renderer.setExpression(null);
     $('iPose').textContent = '–';

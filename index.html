@@ -68,6 +68,16 @@
   #err { color: var(--bad); max-width: 640px; white-space: pre-wrap; }
   .info { color: var(--dim); font-size: 12.5px; margin-top: 12px; display: flex; gap: 18px; flex-wrap: wrap; }
   .info b { color: var(--text); font-weight: 600; }
+  .pill { font-size: 12px; padding: 3px 9px; border-radius: 99px; border: 1px solid var(--line); color: var(--dim); }
+  .pill.ok { color: #0d1a10; background: #6fdc8c; border-color: #6fdc8c; }
+  .pill.wait { color: #2a1d00; background: var(--accent); border-color: var(--accent); }
+  .pill.off { }
+  #bsBox { display: none; margin-top: 10px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--dim);
+    columns: 4 180px; column-gap: 18px; }
+  #bsBox.on { display: block; }
+  #bsBox div { display: flex; gap: 6px; align-items: center; break-inside: avoid; }
+  #bsBox i { display: inline-block; height: 6px; background: var(--accent); border-radius: 3px; }
+  code { color: var(--text); }
   details { margin-top: 14px; color: var(--dim); font-size: 13px; }
   details summary { cursor: pointer; color: var(--text); }
   @media (max-width: 800px) { #stage { grid-template-columns: 1fr; width: min(100%, calc(var(--arn, 1.7778) * 44vh)); } }
@@ -94,6 +104,9 @@
     <span class="sep"></span>
     <button id="btnCalib" disabled title="Look straight at the camera with a neutral face">Recalibrate face</button>
     <button id="btnShot" disabled>Save image</button>
+    <span class="sep"></span>
+    <label class="tog" title="Stream head pose and 68 blendshapes to the relay, which sends them on as OSC / UDP"><input type="checkbox" id="tSend"> Send to apps</label>
+    <span id="sendStatus" class="pill off">off</span>
   </div>
 
   <div id="stage">
@@ -121,6 +134,28 @@
     <span>Runs on: <b id="iBackend">–</b></span>
     <span>Head: <b id="iPose">–</b></span>
   </div>
+
+  <div id="bsBox"></div>
+
+  <details id="sendHelp">
+    <summary>Send to other apps (OSC / UDP)</summary>
+    <p>Web pages can't send OSC or UDP themselves, so a small relay program on
+    your computer passes the data on. Download
+    <a href="relay/gnm_relay.py" download>gnm_relay.py</a> (no installs needed besides Python 3)
+    and run it in a terminal:</p>
+    <p><code>python3 gnm_relay.py</code></p>
+    <p>Then tick <b>Send to apps</b>. By default the relay sends OSC to
+    <code>127.0.0.1:8338</code>, FaceOSC's port, so things made for FaceOSC work
+    as they are (<code>/found</code>, <code>/pose/orientation</code>,
+    <code>/gesture/mouth/height</code>, …). It also sends <code>/gnm/pose</code>
+    (yaw, pitch, roll in degrees), <code>/gnm/blendshape/&lt;name&gt;</code> for all 68
+    OpenXR blendshapes (0–1) and <code>/gnm/blendshapes</code> with all of them at once.
+    Add <code>--udp 127.0.0.1:9000</code> for JSON over UDP, or
+    <code>--osc 192.168.1.50:8000</code> to send to another device; run
+    <code>python3 gnm_relay.py --help</code> for everything.</p>
+    <p>If your browser asks whether this page may access devices on your local
+    network, allow it: that's the connection to the relay.</p>
+  </details>
 
   <details>
     <summary>How it works</summary>
