@@ -1120,6 +1120,9 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
     const msg = {t: Date.now() / 1000, found: true, yaw: eu.yaw, pitch: eu.pitch, roll: eu.roll,
       rvec: quatToVec(rotToQuat(Rsend)), quat: rotToQuat(Rsend), tvec: t || [0, 0, 0.6], confidence: lastPred ? 1 / (1 + lastPred.medSigma) : 0,
       image: {w: state.w, h: state.h}, manipulated};
+    if (manip.mode.pose !== 'track') {   // gaze from the eye sliders (degrees; yaw + = your left, pitch + = down)
+      msg.eyes = {lYaw: manip.get('eyeLYaw'), lPitch: manip.get('eyeLPitch'), rYaw: manip.get('eyeRYaw'), rPitch: manip.get('eyeRPitch')};
+    }
     if (lastPred) {
       const [bx0, by0, bx1, by1] = bbox(lastPred.pts);
       msg.face = {x: (bx0 + bx1) / 2, y: (by0 + by1) / 2, w: bx1 - bx0, h: by1 - by0, scale: (bx1 - bx0) / (0.25 * state.w)};

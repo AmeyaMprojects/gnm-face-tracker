@@ -37,7 +37,18 @@ python3 relay/gnm_relay.py --udp 127.0.0.1:9000   # also JSON over UDP
 python3 relay/gnm_relay.py --osc 192.168.1.50:8000   # OSC to another device
 ```
 
-Then tick **Send to apps** on the page. OSC addresses: FaceOSC's
+Then tick **Send to apps** on the page.
+
+**Unreal Engine:** the relay sends Live Link Face packets (61 ARKit channels:
+52 blendshapes + head yaw/pitch/roll + eye yaw/pitch/roll, rotations in
+radians) at 30 fps to `127.0.0.1:11111` as subject `MaxRandomFace` —
+byte-for-byte the same format as the Random Face Glitch Max patch
+(`--livelink HOST:PORT`, `--subject NAME`, `--invert-yaw|pitch|roll`).
+
+**Max/MSP:** `/feature <ARKitName> <value>` for all 61 channels to port 8339
+(`[udpreceive 8339] → [route /feature] → [prepend feature]`).
+
+OSC addresses: FaceOSC's
 (`/found`, `/pose/position`, `/pose/scale`, `/pose/orientation`,
 `/gesture/mouth/width`, `/gesture/mouth/height`, `/gesture/eyebrow/left|right`,
 `/gesture/eye/left|right`, `/gesture/jaw`, `/gesture/nostrils`; gesture values

@@ -189,14 +189,16 @@
     <a href="relay/gnm_relay.py" download>gnm_relay.py</a> (no installs needed besides Python 3)
     and run it in a terminal:</p>
     <p><code>python3 gnm_relay.py</code></p>
-    <p>Then tick <b>Send to apps</b>. By default the relay sends OSC to
-    <code>127.0.0.1:8338</code>, FaceOSC's port, so things made for FaceOSC work
-    as they are (<code>/found</code>, <code>/pose/orientation</code>,
-    <code>/gesture/mouth/height</code>, …). It also sends <code>/gnm/pose</code>
-    (yaw, pitch, roll in degrees), <code>/gnm/blendshape/&lt;name&gt;</code> for all 68
-    OpenXR blendshapes (0–1) and <code>/gnm/blendshapes</code> with all of them at once.
-    Add <code>--udp 127.0.0.1:9000</code> for JSON over UDP, or
-    <code>--osc 192.168.1.50:8000</code> to send to another device; run
+    <p>Then tick <b>Send to apps</b>. The relay sends:</p>
+    <p><b>Unreal Engine (Live Link Face):</b> the 61 ARKit channels (52 blendshapes + head and
+    eye rotations), 30 times a second, to <code>127.0.0.1:11111</code> as subject
+    <code>MaxRandomFace</code>, byte-for-byte the same as the Random Face Glitch Max patch, so
+    the same Unreal setup works. Use <code>--subject MyFace</code> if the Max patch runs at the same time.</p>
+    <p><b>Max/MSP:</b> <code>/feature &lt;ARKitName&gt; &lt;value&gt;</code> to port 8339 for all 61 channels
+    (<code>[udpreceive 8339] → [route /feature] → [prepend feature]</code> gives the patch's own messages).</p>
+    <p><b>OSC</b> to <code>127.0.0.1:8338</code>, FaceOSC's port (<code>/found</code>, <code>/pose/orientation</code>,
+    <code>/gesture/mouth/height</code>, …), plus <code>/gnm/pose</code> and <code>/gnm/blendshape/&lt;name&gt;</code>
+    for all 68 GNM blendshapes. Add <code>--udp 127.0.0.1:9000</code> for JSON over UDP; run
     <code>python3 gnm_relay.py --help</code> for everything.</p>
     <p>If your browser asks whether this page may access devices on your local
     network, allow it: that's the connection to the relay.</p>
@@ -213,6 +215,6 @@
     GNM is © Google, Apache 2.0.</p>
   </details>
 </main>
-<script type="module" src="app.js?v=1.4.0"></script>
+<script type="module" src="app.js?v=1.5.0"></script>
 </body>
 </html>

@@ -31,7 +31,23 @@ patches made for FaceOSC work as they are. Messages sent every frame:
     /gnm/names              68 s  the blendshape names
     /gnm/blendshape/<name>  f     one message per blendshape, 0..1
 
+Unreal Live Link (same as the "Random Face Glitch 61CH" Max patch):
+  Live Link Face packets with the 61 ARKit channels (52 blendshapes + head
+  yaw/pitch/roll + left/right eye yaw/pitch/roll), 30 times a second, to
+  127.0.0.1:11111 as subject "MaxRandomFace". Byte-for-byte the format of the
+  patch's native_livelink_sender.js, so the same Unreal setup works.
+  Head/eye rotations are in radians with the patch's directions: yaw + =
+  turning to your left, pitch + = looking up, roll + = tilting to your left.
+  Each channel is also sent to Max as OSC:  /feature <ARKitName> <value>
+  (in Max: [udpreceive 8339] -> [route /feature] -> [prepend feature]).
+
 Options:
+  --livelink HOST:PORT  Live Link Face target (default 127.0.0.1:11111).
+  --no-livelink      Don't send Live Link.
+  --subject NAME     Live Link subject name (default MaxRandomFace).
+  --livelink-fps N   Live Link packets per second (default 30).
+  --feature-osc HOST:PORT  Where to send /feature messages (default 127.0.0.1:8339).
+  --invert-yaw / --invert-pitch / --invert-roll   Flip a rotation direction.
   --osc HOST:PORT    OSC target (default 127.0.0.1:8338). Repeatable.
   --no-osc           Don't send OSC.
   --udp HOST:PORT    Also send the raw JSON as UDP (same format as the Python
@@ -124,6 +140,109 @@ def faceosc_messages(frame: dict) -> list[bytes]:
         osc_message('/gesture/nostrils', _lerp(5.0, 7.0, (g('nose_wrinkler_l') + g('nose_wrinkler_r')) / 2)),
     ]
   return msgs
+
+
+# --------------------------------------------------------------------------
+# Unreal Live Link Face (ARKit 61 channels), as in the Max patch
+# --------------------------------------------------------------------------
+
+ARKIT_CHANNELS = [
+    'EyeBlinkLeft', 'EyeLookDownLeft', 'EyeLookInLeft', 'EyeLookOutLeft', 'EyeLookUpLeft', 'EyeSquintLeft', 'EyeWideLeft',
+    'EyeBlinkRight', 'EyeLookDownRight', 'EyeLookInRight', 'EyeLookOutRight', 'EyeLookUpRight', 'EyeSquintRight', 'EyeWideRight',
+    'JawForward', 'JawLeft', 'JawRight', 'JawOpen', 'MouthClose', 'MouthFunnel', 'MouthPucker', 'MouthLeft', 'MouthRight',
+    'MouthSmileLeft', 'MouthSmileRight', 'MouthFrownLeft', 'MouthFrownRight', 'MouthDimpleLeft', 'MouthDimpleRight',
+    'MouthStretchLeft', 'MouthStretchRight', 'MouthRollLower', 'MouthRollUpper', 'MouthShrugLower', 'MouthShrugUpper',
+    'MouthPressLeft', 'MouthPressRight', 'MouthLowerDownLeft', 'MouthLowerDownRight', 'MouthUpperUpLeft', 'MouthUpperUpRight',
+    'BrowDownLeft', 'BrowDownRight', 'BrowInnerUp', 'BrowOuterUpLeft', 'BrowOuterUpRight', 'CheekPuff', 'CheekSquintLeft',
+    'CheekSquintRight', 'NoseSneerLeft', 'NoseSneerRight', 'TongueOut', 'HeadYaw', 'HeadPitch', 'HeadRoll',
+    'LeftEyeYaw', 'LeftEyePitch', 'LeftEyeRoll', 'RightEyeYaw', 'RightEyePitch', 'RightEyeRoll']
+
+# ARKit blendshape <- GNM/OpenXR blendshapes (averaged). "Left" = your left.
+# Eye "In" looks towards the nose: for the left eye that's looking right.
+ARKIT_FROM_OPENXR = {
+    'EyeBlinkLeft': ['eyes_closed_l'], 'EyeLookDownLeft': ['eyes_look_down_l'], 'EyeLookInLeft': ['eyes_look_right_l'],
+    'EyeLookOutLeft': ['eyes_look_left_l'], 'EyeLookUpLeft': ['eyes_look_up_l'], 'EyeSquintLeft': ['lid_tightener_l'],
+    'EyeWideLeft': ['upper_lid_raiser_l'],
+    'EyeBlinkRight': ['eyes_closed_r'], 'EyeLookDownRight': ['eyes_look_down_r'], 'EyeLookInRight': ['eyes_look_left_r'],
+    'EyeLookOutRight': ['eyes_look_right_r'], 'EyeLookUpRight': ['eyes_look_up_r'], 'EyeSquintRight': ['lid_tightener_r'],
+    'EyeWideRight': ['upper_lid_raiser_r'],
+    'JawForward': ['jaw_thrust'], 'JawLeft': ['jaw_sideways_left'], 'JawRight': ['jaw_sideways_right'], 'JawOpen': ['jaw_drop'],
+    'MouthClose': ['lips_toward'], 'MouthFunnel': ['lip_funneler_lb', 'lip_funneler_lt', 'lip_funneler_rb', 'lip_funneler_rt'],
+    'MouthPucker': ['lip_pucker_l', 'lip_pucker_r'], 'MouthLeft': ['mouth_left'], 'MouthRight': ['mouth_right'],
+    'MouthSmileLeft': ['lip_corner_puller_l'], 'MouthSmileRight': ['lip_corner_puller_r'],
+    'MouthFrownLeft': ['lip_corner_depressor_l'], 'MouthFrownRight': ['lip_corner_depressor_r'],
+    'MouthDimpleLeft': ['dimpler_l'], 'MouthDimpleRight': ['dimpler_r'],
+    'MouthStretchLeft': ['lip_stretcher_l'], 'MouthStretchRight': ['lip_stretcher_r'],
+    'MouthRollLower': ['lip_suck_lb', 'lip_suck_rb'], 'MouthRollUpper': ['lip_suck_lt', 'lip_suck_rt'],
+    'MouthShrugLower': ['chin_raiser_b'], 'MouthShrugUpper': ['chin_raiser_t'],
+    'MouthPressLeft': ['lip_pressor_l'], 'MouthPressRight': ['lip_pressor_r'],
+    'MouthLowerDownLeft': ['lower_lip_depressor_l'], 'MouthLowerDownRight': ['lower_lip_depressor_r'],
+    'MouthUpperUpLeft': ['upper_lip_raiser_l'], 'MouthUpperUpRight': ['upper_lip_raiser_r'],
+    'BrowDownLeft': ['brow_lowerer_l'], 'BrowDownRight': ['brow_lowerer_r'],
+    'BrowInnerUp': ['inner_brow_raiser_l', 'inner_brow_raiser_r'],
+    'BrowOuterUpLeft': ['outer_brow_raiser_l'], 'BrowOuterUpRight': ['outer_brow_raiser_r'],
+    'CheekPuff': ['cheek_puff_l', 'cheek_puff_r'], 'CheekSquintLeft': ['cheek_raiser_l'], 'CheekSquintRight': ['cheek_raiser_r'],
+    'NoseSneerLeft': ['nose_wrinkler_l'], 'NoseSneerRight': ['nose_wrinkler_r'], 'TongueOut': ['tongue_out'],
+}
+DEVICE_ID = '12345678-1234-1234-1234-123456789abc'   # same 36-char id as the Max patch
+
+
+def arkit_values(frame: dict, signs=(1, 1, 1)) -> list[float]:
+  """61 Live Link Face values (blendshapes 0..1, rotations in radians)."""
+  bs = frame.get('blendshapes') or {}
+  vals = []
+  for name in ARKIT_CHANNELS[:52]:
+    src = ARKIT_FROM_OPENXR[name]
+    vals.append(max(0.0, min(1.0, sum(float(bs.get(n, 0.0)) for n in src) / len(src))))
+  d2r = math.pi / 180
+  sy, sp, sr = signs
+  # Page sends: yaw + = turning to your left, pitch + = looking down,
+  # roll + = tilting to your right. The Max patch / Unreal mapping uses
+  # yaw + = left, pitch + = up, roll + = left.
+  yaw = sy * float(frame.get('yaw', 0)) * d2r
+  pitch = -sp * float(frame.get('pitch', 0)) * d2r
+  roll = -sr * float(frame.get('roll', 0)) * d2r
+  eyes = frame.get('eyes') or {}
+  ly, lp = sy * float(eyes.get('lYaw', 0)) * d2r, -sp * float(eyes.get('lPitch', 0)) * d2r
+  ry, rp = sy * float(eyes.get('rYaw', 0)) * d2r, -sp * float(eyes.get('rPitch', 0)) * d2r
+  clamp = lambda v: max(-1.0, min(1.0, v))   # the patch clamps to -1..1 too
+  vals += [clamp(yaw), clamp(pitch), clamp(roll), clamp(ly), clamp(lp), 0.0, clamp(ry), clamp(rp), 0.0]
+  return vals
+
+
+def livelink_packet(values: list[float], subject: str, frame_no: int, fps: int) -> bytes:
+  """Live Link Face UDP packet, identical in layout to the Max patch's."""
+  name = subject.encode('utf-8')
+  return (struct.pack('>B', 6) + struct.pack('>I', len(DEVICE_ID)) + DEVICE_ID.encode('ascii')
+          + struct.pack('>I', len(name)) + name
+          + struct.pack('>IIII', frame_no & 0xFFFFFFFF, 0, fps, 1)
+          + struct.pack('>B', len(values)) + struct.pack('>' + 'f' * len(values), *values))
+
+
+class LiveLinkSender:
+  def __init__(self, target, subject, fps, feature_osc, signs):
+    self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    self.target, self.subject, self.fps = target, subject, fps
+    self.feature_osc, self.signs = feature_osc, signs
+    self.values = [0.0] * len(ARKIT_CHANNELS)
+    self.frame_no = 0
+
+  def update(self, frame: dict):
+    if frame.get('found'):
+      self.values = arkit_values(frame, self.signs)
+    # when the face is lost the last values are held, like the Max patch
+    if self.feature_osc:
+      for n, v in zip(ARKIT_CHANNELS, self.values):
+        try: self.sock.sendto(osc_message('/feature', n, float(v)), self.feature_osc)
+        except OSError: pass
+
+  async def run(self):
+    period = 1.0 / self.fps
+    while True:
+      self.frame_no += 1
+      try: self.sock.sendto(livelink_packet(self.values, self.subject, self.frame_no, self.fps), self.target)
+      except OSError: pass
+      await asyncio.sleep(period)
 
 
 class Outputs:
@@ -222,7 +341,23 @@ def main():
   p.add_argument('--udp', action='append', default=[], metavar='HOST:PORT')
   p.add_argument('--ws-port', type=int, default=9980)
   p.add_argument('--quiet', action='store_true')
+  p.add_argument('--livelink', default='127.0.0.1:11111', metavar='HOST:PORT')
+  p.add_argument('--no-livelink', action='store_true')
+  p.add_argument('--subject', default='MaxRandomFace')
+  p.add_argument('--livelink-fps', type=int, default=30)
+  p.add_argument('--feature-osc', default='127.0.0.1:8339', metavar='HOST:PORT')
+  p.add_argument('--no-feature-osc', action='store_true')
+  p.add_argument('--invert-yaw', action='store_true')
+  p.add_argument('--invert-pitch', action='store_true')
+  p.add_argument('--invert-roll', action='store_true')
   a = p.parse_args()
+  livelink = None
+  if not a.no_livelink:
+    import re
+    subject = re.sub(r'[^A-Za-z0-9_-]', '_', a.subject) or 'MaxRandomFace'
+    signs = (-1 if a.invert_yaw else 1, -1 if a.invert_pitch else 1, -1 if a.invert_roll else 1)
+    livelink = LiveLinkSender(parse_target(a.livelink), subject, max(1, min(120, a.livelink_fps)),
+                              None if a.no_feature_osc else parse_target(a.feature_osc), signs)
   osc = [] if a.no_osc else [parse_target(t) for t in (a.osc or ['127.0.0.1:8338'])]
   udp = [parse_target(t) for t in a.udp]
   out = Outputs(osc, udp)
@@ -241,6 +376,7 @@ def main():
         except json.JSONDecodeError:
           continue
         out.send(raw, frame)
+        if livelink: livelink.update(frame)
         stats['n'] += 1
         now = time.time()
         if not a.quiet and now - stats['t'] > 0.5:
@@ -266,8 +402,13 @@ def main():
     print(f'  waiting for the web page on ws://localhost:{a.ws_port}')
     for h, pt in osc: print(f'  sending OSC to {h}:{pt}')
     for h, pt in udp: print(f'  sending JSON over UDP to {h}:{pt}')
+    if livelink:
+      print(f'  sending Unreal Live Link Face to {livelink.target[0]}:{livelink.target[1]} as subject "{livelink.subject}" ({livelink.fps} fps)')
+      if livelink.feature_osc: print(f'  sending /feature <ARKitName> <value> OSC to {livelink.feature_osc[0]}:{livelink.feature_osc[1]}')
     print('  press Ctrl+C to stop\n', flush=True)
     async with server:
+      if livelink:
+        asyncio.create_task(livelink.run())
       await server.serve_forever()
 
   try:
