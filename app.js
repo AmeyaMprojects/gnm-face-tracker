@@ -38,9 +38,10 @@ function setProgress() {
   $('loadBar').style.width = `${Math.min(100, (100 * got) / totalBytes).toFixed(1)}%`;
   $('loadText').textContent = `${(got / 1e6).toFixed(1)} / ${(totalBytes / 1e6).toFixed(0)} MB`;
 }
+const ASSET_VERSION = '1.3.1';   // bump when model files change, so browsers don't mix old and new
 async function fetchBuf(key) {
   const [url] = files[key];
-  const res = await fetch(url);
+  const res = await fetch(`${url}?v=${ASSET_VERSION}`);
   if (!res.ok) throw new Error(`Could not load ${url} (${res.status})`);
   const reader = res.body.getReader();
   const chunks = [];
@@ -126,8 +127,8 @@ const sender = {
       this.loading = (async () => {
         this.setStatus('wait', 'loading…');
         const [m, names] = await Promise.all([
-          loadAndCompile('./models/openxr_mapper.tflite', {accelerator: 'wasm'}),
-          fetch('models/openxr_names.json').then((r) => r.json())]);
+          loadAndCompile(`./models/openxr_mapper.tflite?v=${ASSET_VERSION}`, {accelerator: 'wasm'}),
+          fetch(`models/openxr_names.json?v=${ASSET_VERSION}`).then((r) => r.json())]);
         this.mapper = m; this.names = names.names; this.inDim = names.input_dimension;
       })();
     }
