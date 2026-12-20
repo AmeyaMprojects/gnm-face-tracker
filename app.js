@@ -607,10 +607,12 @@ void main() {
   vec3 n = normalize(cross(dFdx(vPos), dFdy(vPos)));
   vec3 toCam = normalize(-vPos);
   if (dot(n, toCam) < 0.0) n = -n;
-  vec3 L = normalize(vec3(0.35, -0.55, -1.0));
-  float d = max(dot(n, L), 0.0);
-  float rim = pow(1.0 - max(dot(n, toCam), 0.0), 3.0);
-  vec3 c = uColor * (0.22 + 0.78 * d) + 0.25 * rim * vec3(0.7, 0.85, 1.0);
+  vec3 L = normalize(vec3(0.45, -0.6, -0.9));
+  vec3 L2 = normalize(vec3(-0.6, -0.1, -0.8));          // soft fill from the other side
+  float d = max(dot(n, L), 0.0), d2 = max(dot(n, L2), 0.0);
+  float rim = pow(1.0 - max(dot(n, toCam), 0.0), 2.5);
+  float spec = pow(max(dot(reflect(-L, n), toCam), 0.0), 24.0);
+  vec3 c = uColor * (0.20 + 0.72 * d + 0.22 * d2) + 0.10 * spec + 0.28 * rim * vec3(0.88, 0.95, 1.0);
   o = vec4(c * uAlpha, uAlpha);
 }`;
 
@@ -890,8 +892,8 @@ function buildPanel() {
     const help = document.createElement('div'); help.className = 'phelp'; help.textContent = HELP[t]; page.appendChild(help);
     if (t === 'expression') {
       const ex = document.createElement('div'); ex.className = 'pcard';
-      ex.innerHTML = `<div class="prow"><label>Exaggerate tracked</label><input type="range" min="0" max="3" step="0.01" value="1" id="pGain"><output>×1.00</output></div>
-        <div class="prow"><label>Freeze tracked face</label><input type="checkbox" id="pFreeze"><span class="pnote">hold the current tracked expression & pose</span></div>`;
+      ex.innerHTML = `<div class="prow"><label title="Multiply the tracked expression">Exaggerate</label><input type="range" min="0" max="3" step="0.01" value="1" id="pGain"><output>×1.00</output></div>
+        <div class="prow"><label title="Hold the current tracked expression and pose">Freeze face</label><input type="checkbox" id="pFreeze"><span class="pnote">hold the current tracked expression & pose</span></div>`;
       page.appendChild(ex);
     }
     for (const g of PANEL[t]) {
@@ -967,10 +969,12 @@ let lastPred = null;
 
 function applyToggles() {
   stage.classList.toggle('nopanel', !$('tPanel').checked);
+  $('work').classList.toggle('nopanel', !$('tSide').checked);
+  if (!state.running && renderer.gl && fit.K) requestAnimationFrame(() => draw(0.03, false, 0, 0));
   const m = $('tMirror').checked;
   frameCanvas.classList.toggle('mirror', m); lmCanvas.classList.toggle('mirror', m);
 }
-for (const id of ['tPanel', 'tMirror']) $(id).addEventListener('change', applyToggles);
+for (const id of ['tPanel', 'tMirror', 'tSide']) $(id).addEventListener('change', applyToggles);
 $('btnCalib').onclick = () => fit.recalibrate();
 $('btnShot').onclick = saveImage;
 
@@ -1128,13 +1132,13 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   } else if (sender.enabled && (state.stream || video.src)) sender.send({t: Date.now() / 1000, found: false});
   // --- render
   const cam = {f: fit.K.f, cx: fit.K.cx, cy: fit.K.cy, W: state.w, H: state.h};
-  if (live && t && $('tMesh').checked) renderer.draw(toView(vr), cam, Rg, t, mirror, [1.0, 0.78, 0.36], 0.72);
+  if (live && t && $('tMesh').checked) renderer.draw(toView(vr), cam, Rg, t, mirror, [0.62, 0.82, 1.0], 0.62);
   if ($('tPanel').checked) {
-    const dist = 2.3 * H.meta.units_extent;
+    const dist = 2.05 * H.meta.units_extent;
     const Rc = mat3vec(Rg, H.cm);
     const tp = [-Rc[0], -Rc[1], dist - Rc[2]];
     const pcam = {f: 1.4 * state.h, cx: state.w / 2, cy: state.h / 2, W: state.w, H: state.h};
-    renderer.draw(toView(pr), pcam, Rg, tp, mirror, [0.80, 0.86, 0.95], 1.0);
+    renderer.draw(toView(pr), pcam, Rg, tp, mirror, [0.60, 0.79, 0.97], 1.0);
   }
   $('hud').textContent = hud.join('\n');
   $('iFps').textContent = `${state.fps.toFixed(1)} fps`;
@@ -1146,11 +1150,11 @@ const fmt = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
 function drawLandmarks(pts, R, t) {
   const g = lmCtx, conn = H.conn;
   g.lineWidth = Math.max(1, state.w / 900);
-  g.strokeStyle = 'rgba(110,230,140,0.55)';
+  g.strokeStyle = 'rgba(140,205,255,0.55)';
   g.beginPath();
   for (const [a, b] of conn) { g.moveTo(pts[2 * a], pts[2 * a + 1]); g.lineTo(pts[2 * b], pts[2 * b + 1]); }
   g.stroke();
-  g.fillStyle = 'rgba(255,200,90,0.9)';
+  g.fillStyle = 'rgba(230,244,255,0.9)';
   const r = Math.max(1, state.w / 700);
   for (let i = 0; i < 729; i++) g.fillRect(pts[2 * i] - r / 2, pts[2 * i + 1] - r / 2, r, r);
   // head axes
