@@ -28,6 +28,7 @@ const files = {
   skin: ['models/head_skin.bin', 71e3],
   o2p: ['models/openxr_to_pca.bin', 104e3],
   bsNames: ['models/openxr_names.json', 1.3e3],
+  parts: ['models/head_parts.bin', 212e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
 };
@@ -38,7 +39,7 @@ function setProgress() {
   $('loadBar').style.width = `${Math.min(100, (100 * got) / totalBytes).toFixed(1)}%`;
   $('loadText').textContent = `${(got / 1e6).toFixed(1)} / ${(totalBytes / 1e6).toFixed(0)} MB`;
 }
-const ASSET_VERSION = '1.3.1';   // bump when model files change, so browsers don't mix old and new
+const ASSET_VERSION = '1.7.0';   // bump when model files change, so browsers don't mix old and new
 async function fetchBuf(key) {
   const [url] = files[key];
   const res = await fetch(`${url}?v=${ASSET_VERSION}`);
@@ -349,7 +350,7 @@ function setupHead(buf) {
   let xr = [Infinity, -Infinity];
   for (let l = 0; l < L; l++) { xr[0] = Math.min(xr[0], lmT[l * 3]); xr[1] = Math.max(xr[1], lmT[l * 3]); }
   H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm,
-       skin: new Uint8Array(buf.skin), o2p: new Float32Array(buf.o2p),
+       skin: new Uint8Array(buf.skin), o2p: new Float32Array(buf.o2p), parts: new Uint16Array(buf.parts),
        bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
        lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
        tris: new Uint16Array(buf.tris), conn: meta.connectivity};
@@ -1006,6 +1007,207 @@ function buildPanel() {
 }
 function redrawIfIdle() { if (!state.running && renderer.gl && fit.K) draw(0.03, false, 0, 0); }
 
+
+// --------------------------------------------------------------------------
+// STL export for 3D printing: the head as currently shown, closed and upright
+// --------------------------------------------------------------------------
+let lastFinalE = null;
+
+function currentVertices() {
+  // identity (renderer.base) + expression, then the neck/head/eye joints
+  const {V, NEr, exprQ, seR, skin} = H, n = V * 3;
+  const p = Float64Array.from(renderer.base);
+  const e = lastFinalE || new Float64Array(NEr);
+  for (let k = 0; k < NEr; k++) {
+    const c = e[k] * seR[k];
+    if (!c) continue;
+    const o = k * n;
+    for (let i = 0; i < n; i++) p[i] += c * exprQ[o + i];
+  }
+  const J = manip.jointMats(), out = new Float64Array(n);
+  for (let v = 0; v < V; v++) {
+    const x = p[3 * v], y = p[3 * v + 1], z = p[3 * v + 2];
+    let ox = 0, oy = 0, oz = 0;
+    for (let j = 0; j < 4; j++) {
+      const w = skin[v * 4 + j] / 255;
+      if (!w) continue;
+      const m = j * 16;   // column-major 4x4
+      ox += w * (J[m] * x + J[m + 4] * y + J[m + 8] * z + J[m + 12]);
+      oy += w * (J[m + 1] * x + J[m + 5] * y + J[m + 9] * z + J[m + 13]);
+      oz += w * (J[m + 2] * x + J[m + 6] * y + J[m + 10] * z + J[m + 14]);
+    }
+    out[3 * v] = ox; out[3 * v + 1] = oy; out[3 * v + 2] = oz;
+  }
+  return out;
+}
+
+function partTris(name) { const [o, len] = H.meta.parts[name]; return H.parts.subarray(o, o + len); }
+
+// Keep the part of a closed-except-bottom surface above y = yc, and close the
+// cut with a flat cap (so the print stands on a flat base).
+function clipAndCap(P, tris, yc) {
+  const pos = Array.from(P), out = [], segs = [], cache = new Map();
+  const d = (i) => { const v = pos[3 * i + 1] - yc; return v === 0 ? 1e-12 : v; };
+  const cut = (a, b) => {
+    const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+    let i = cache.get(key);
+    if (i === undefined) {
+      const da = d(a), db = d(b), t = da / (da - db);
+      i = pos.length / 3;
+      for (let c = 0; c < 3; c++) pos.push(pos[3 * a + c] + t * (pos[3 * b + c] - pos[3 * a + c]));
+      pos[3 * i + 1] = yc;
+      cache.set(key, i);
+    }
+    return i;
+  };
+  for (let t = 0; t < tris.length; t += 3) {
+    const v = [tris[t], tris[t + 1], tris[t + 2]], inside = v.map((i) => d(i) > 0);
+    const k = inside.filter(Boolean).length;
+    if (k === 3) { out.push(v[0], v[1], v[2]); continue; }
+    if (k === 0) continue;
+    const poly = []; let exit = -1;
+    for (let q = 0; q < 3; q++) {
+      const a = v[q], b = v[(q + 1) % 3], ia = inside[q], ib = inside[(q + 1) % 3];
+      if (ia) poly.push(a);
+      if (ia !== ib) {
+        const c = cut(a, b); poly.push(c);
+        if (ia) exit = c; else if (exit >= 0) { segs.push([exit, c]); exit = -1; } else poly.enter = c;
+      }
+    }
+    if (exit >= 0 && poly.enter !== undefined) segs.push([exit, poly.enter]);
+    for (let q = 1; q + 1 < poly.length; q++) out.push(poly[0], poly[q], poly[q + 1]);
+  }
+  // chain the cut segments into loops and fill each one
+  const next = new Map(segs.map(([a, b]) => [a, b]));
+  const used = new Set();
+  let loops = 0;
+  for (const [start] of segs) {
+    if (used.has(start)) continue;
+    const loop = []; let cur = start;
+    while (cur !== undefined && !used.has(cur)) { used.add(cur); loop.push(cur); cur = next.get(cur); }
+    if (loop.length < 3) continue;
+    for (const [a, b, c] of earClip(loop, (i) => [pos[3 * i], pos[3 * i + 2]])) out.push(c, b, a);   // reversed: cap faces down
+    loops++;
+  }
+  return {pos, tris: out, loops};
+}
+
+// Ear clipping of a simple polygon given as vertex ids; returns triangles in the polygon's winding
+function earClip(ids, xy) {
+  const pts = ids.map(xy), n = ids.length, idx = [...Array(n).keys()], tris = [];
+  let area = 0;
+  for (let i = 0; i < n; i++) { const a = pts[i], b = pts[(i + 1) % n]; area += a[0] * b[1] - b[0] * a[1]; }
+  const sgn = area > 0 ? 1 : -1;
+  const cross = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const inTri = (p, a, b, c) => sgn * cross(a, b, p) > 0 && sgn * cross(b, c, p) > 0 && sgn * cross(c, a, p) > 0;
+  let guard = 0;
+  while (idx.length > 3 && guard++ < 10 * n * n) {
+    let clipped = false;
+    for (let i = 0; i < idx.length; i++) {
+      const i0 = idx[(i + idx.length - 1) % idx.length], i1 = idx[i], i2 = idx[(i + 1) % idx.length];
+      const a = pts[i0], b = pts[i1], c = pts[i2];
+      if (sgn * cross(a, b, c) <= 1e-18) continue;   // reflex
+      let ear = true;
+      for (const j of idx) if (j !== i0 && j !== i1 && j !== i2 && inTri(pts[j], a, b, c)) { ear = false; break; }
+      if (!ear) continue;
+      tris.push([ids[i0], ids[i1], ids[i2]]); idx.splice(i, 1); clipped = true; break;
+    }
+    if (!clipped) { const i0 = idx[0]; for (let i = 1; i + 1 < idx.length; i++) tris.push([ids[i0], ids[idx[i]], ids[idx[i + 1]]]); return tris; }
+  }
+  if (idx.length === 3) tris.push(idx.map((i) => ids[i]));
+  return tris;
+}
+
+// Close the open rims of a part (eyeballs, teeth, tongue) with small fans
+function fanCap(pos, tris) {
+  const count = new Map();
+  for (let t = 0; t < tris.length; t += 3) for (let q = 0; q < 3; q++) {
+    const a = tris[t + q], b = tris[t + (q + 1) % 3];
+    count.set(`${a}_${b}`, (count.get(`${a}_${b}`) || 0) + 1);
+  }
+  const next = new Map();
+  for (const key of count.keys()) { const [a, b] = key.split('_').map(Number); if (!count.has(`${b}_${a}`)) next.set(a, b); }
+  const used = new Set(), out = Array.from(tris);
+  for (const start of next.keys()) {
+    if (used.has(start)) continue;
+    const loop = []; let cur = start;
+    while (cur !== undefined && !used.has(cur)) { used.add(cur); loop.push(cur); cur = next.get(cur); }
+    const c = pos.length / 3, m = [0, 0, 0];
+    for (const i of loop) for (let k = 0; k < 3; k++) m[k] += pos[3 * i + k] / loop.length;
+    pos.push(...m);
+    for (let i = 0; i < loop.length; i++) out.push(loop[(i + 1) % loop.length], loop[i], c);
+  }
+  return out;
+}
+
+function signedVolume(pos, tris) {
+  let v = 0;
+  for (let t = 0; t < tris.length; t += 3) {
+    const a = 3 * tris[t], b = 3 * tris[t + 1], c = 3 * tris[t + 2];
+    v += pos[a] * (pos[b + 1] * pos[c + 2] - pos[b + 2] * pos[c + 1]) - pos[a + 1] * (pos[b] * pos[c + 2] - pos[b + 2] * pos[c])
+       + pos[a + 2] * (pos[b] * pos[c + 1] - pos[b + 1] * pos[c]);
+  }
+  return v / 6;
+}
+
+function buildPrintMesh({heightMM = 100, base = 'bust', eyes = true, mouth = false} = {}) {
+  const P = currentVertices();
+  const yc = H.meta.cut_heights[base] ?? H.meta.cut_heights.bust;
+  const skinPart = clipAndCap(P, partTris('skin'), yc);
+  const pos = skinPart.pos, shells = [skinPart.tris];
+  const extra = [...(eyes ? ['left_eye', 'right_eye'] : []), ...(mouth ? ['upper_teeth_and_gums', 'lower_teeth_and_gums', 'tongue'] : [])];
+  for (const name of extra) shells.push(fanCap(pos, Array.from(partTris(name))));
+  // every shell must face outwards
+  for (const tr of shells) if (signedVolume(pos, tr) < 0) for (let t = 0; t < tr.length; t += 3) { const x = tr[t + 1]; tr[t + 1] = tr[t + 2]; tr[t + 2] = x; }
+  const tris = shells.flat();
+  // model (y up, face +z) -> printer (z up, face -y), in mm, standing on z = 0
+  let minY = Infinity, maxY = -Infinity, cx = 0, cz = 0, n = 0;
+  const usedV = new Set(tris);
+  for (const i of usedV) { const y = pos[3 * i + 1]; if (y < minY) minY = y; if (y > maxY) maxY = y; cx += pos[3 * i]; cz += pos[3 * i + 2]; n++; }
+  cx /= n; cz /= n;
+  const k = heightMM / (maxY - minY);
+  const X = (i) => (pos[3 * i] - cx) * k, Y = (i) => -(pos[3 * i + 2] - cz) * k, Z = (i) => Math.max(0, (pos[3 * i + 1] - minY) * k);
+  return {tris, X, Y, Z, loops: skinPart.loops, shells: shells.length, width: 0};
+}
+
+function writeSTL(mesh) {
+  const nt = mesh.tris.length / 3, buf = new ArrayBuffer(84 + 50 * nt), dv = new DataView(buf);
+  const head = 'GNM Face Tracker head - https://pdaa.github.io/gnm-face-tracker/';
+  for (let i = 0; i < 80; i++) dv.setUint8(i, i < head.length ? head.charCodeAt(i) : 32);
+  dv.setUint32(80, nt, true);
+  let o = 84;
+  const t = mesh.tris;
+  for (let f = 0; f < nt; f++) {
+    const a = t[3 * f], b = t[3 * f + 1], c = t[3 * f + 2];
+    const ax = mesh.X(a), ay = mesh.Y(a), az = mesh.Z(a), bx = mesh.X(b), by = mesh.Y(b), bz = mesh.Z(b), cx = mesh.X(c), cy = mesh.Y(c), cz = mesh.Z(c);
+    let nx = (by - ay) * (cz - az) - (bz - az) * (cy - ay), ny = (bz - az) * (cx - ax) - (bx - ax) * (cz - az), nz = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+    for (const v of [nx, ny, nz, ax, ay, az, bx, by, bz, cx, cy, cz]) { dv.setFloat32(o, v, true); o += 4; }
+    dv.setUint16(o, 0, true); o += 2;
+  }
+  return buf;
+}
+
+function exportSTL() {
+  const opts = {heightMM: Math.max(10, Math.min(1000, Number($('stlHeight').value) || 100)), base: $('stlBase').value,
+                eyes: $('stlEyes').checked, mouth: $('stlMouth').checked};
+  const mesh = buildPrintMesh(opts);
+  const blob = new Blob([writeSTL(mesh)], {type: 'model/stl'});
+  const a = document.createElement('a');
+  a.download = `gnm-head-${opts.heightMM}mm-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.stl`;
+  a.href = URL.createObjectURL(blob); a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  $('stlStatus').textContent = `Saved ${(mesh.tris.length / 3).toLocaleString()} triangles, ${(blob.size / 1e6).toFixed(1)} MB. ` +
+    `Closed solid with a flat base, ${opts.heightMM} mm tall.`;
+  window.__lastSTL = {blob, opts};
+}
+function initSTL() {
+  $('btnSTL').onclick = (e) => { e.stopPropagation(); $('stlMenu').hidden = !$('stlMenu').hidden; $('outMenu').hidden = true; };
+  $('stlMenu').addEventListener('click', (e) => e.stopPropagation());
+  document.addEventListener('click', () => { $('stlMenu').hidden = true; });
+  $('stlGo').onclick = () => { $('stlStatus').textContent = 'Building…'; setTimeout(exportSTL, 20); };
+}
+
 // --------------------------------------------------------------------------
 // UI + main loop
 // --------------------------------------------------------------------------
@@ -1161,6 +1363,7 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   // --- manipulation: tracked (+ sliders | sliders only)
   const Rg = manip.mode.pose === 'override' || !R ? FRONT : R;
   const finalE = manip.expression(trackedE);
+  lastFinalE = finalE;
   renderer.setExpression(finalE);
   renderer.setJoints(manip.jointMats());
   const Rsend = matmul3(Rg, manip.headRot);
@@ -1258,6 +1461,7 @@ async function main() {
     $('btnCam').disabled = false; $('btnSample').disabled = false;
     applyToggles();
     buildPanel();
+    initSTL();
     // idle 3D head before a source is started
     stage.style.setProperty('--ar', '16/9'); stage.style.setProperty('--arn', String(16 / 9));
     state.w = 1280; state.h = 720; fit.setCamera(1280, 720);

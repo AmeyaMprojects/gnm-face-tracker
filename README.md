@@ -16,6 +16,11 @@ Live webcam face tracking in the browser with Google's
   (**Tracked**), add the sliders on top of it (**Add**) or replace it
   (**Override**). Plus **Exaggerate tracked** (×0–3) and **Freeze tracked face**.
   The manipulated face is what's drawn and what's sent to other apps.
+- **STL ▾ export for 3D printing:** the head exactly as shown (tracked +
+  manipulated), as a closed, watertight solid with a flat base, upright (Z up),
+  scaled to the height you choose in mm. Bust or head-and-neck, optional
+  eyeballs and teeth/tongue. Tip: tick *Freeze face* first to capture a tracked
+  expression.
 - **Send to apps:** stream head pose and 68 OpenXR blendshapes to other
   programs as OSC (FaceOSC-compatible) or JSON over UDP, through the small
   relay in `relay/gnm_relay.py`
@@ -66,6 +71,7 @@ for each of the 68 blendshapes, `/gnm/blendshapes` (all 68) and `/gnm/names`.
 | `coi-sw.js` | Service worker that enables multi-threading on GitHub Pages |
 | `models/` | GNM landmark model and the GNM Head converted for the web |
 | `lib/` | LiteRT.js runtime |
+| `models/head_parts.bin` | Mesh parts (skin, eyes, teeth, tongue) for STL export |
 | `models/openxr_to_pca.bin` | GNM's blendshape → expression matrix used by the panel |
 | `relay/gnm_relay.py` | WebSocket → OSC / UDP relay for **Send to apps** |
 
