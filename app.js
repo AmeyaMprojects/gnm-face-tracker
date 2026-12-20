@@ -39,7 +39,7 @@ function setProgress() {
   $('loadBar').style.width = `${Math.min(100, (100 * got) / totalBytes).toFixed(1)}%`;
   $('loadText').textContent = `${(got / 1e6).toFixed(1)} / ${(totalBytes / 1e6).toFixed(0)} MB`;
 }
-const ASSET_VERSION = '1.7.0';   // bump when model files change, so browsers don't mix old and new
+const ASSET_VERSION = '1.8.0';   // bump when model files change, so browsers don't mix old and new
 async function fetchBuf(key) {
   const [url] = files[key];
   const res = await fetch(`${url}?v=${ASSET_VERSION}`);
@@ -1118,6 +1118,27 @@ function earClip(ids, xy) {
   return tris;
 }
 
+// Close every open loop of a surface with an ear-clipped patch, projected on
+// the plane given by xy(i) (used for the lips when the mouth cavity is removed)
+function capLoops(pos, tris, xy) {
+  const has = new Set();
+  for (let t = 0; t < tris.length; t += 3) for (let q = 0; q < 3; q++) has.add(`${tris[t + q]}_${tris[t + (q + 1) % 3]}`);
+  const next = new Map();
+  for (let t = 0; t < tris.length; t += 3) for (let q = 0; q < 3; q++) {
+    const a = tris[t + q], b = tris[t + (q + 1) % 3];
+    if (!has.has(`${b}_${a}`)) next.set(a, b);
+  }
+  const used = new Set(), out = Array.from(tris);
+  for (const start of next.keys()) {
+    if (used.has(start)) continue;
+    const loop = []; let cur = start;
+    while (cur !== undefined && !used.has(cur)) { used.add(cur); loop.push(cur); cur = next.get(cur); }
+    if (loop.length < 3) continue;
+    for (const [a, b, c] of earClip(loop, xy)) out.push(c, b, a);
+  }
+  return out;
+}
+
 // Close the open rims of a part (eyeballs, teeth, tongue) with small fans
 function fanCap(pos, tris) {
   const count = new Map();
@@ -1140,6 +1161,16 @@ function fanCap(pos, tris) {
   return out;
 }
 
+// Splits a triangle list into its separately connected pieces
+function splitShells(tris) {
+  const parent = new Map(), find = (x) => { while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); } return x; };
+  for (const v of tris) if (!parent.has(v)) parent.set(v, v);
+  for (let t = 0; t < tris.length; t += 3) { const a = find(tris[t]); parent.set(find(tris[t + 1]), a); parent.set(find(tris[t + 2]), a); }
+  const groups = new Map();
+  for (let t = 0; t < tris.length; t += 3) { const r = find(tris[t]); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(tris[t], tris[t + 1], tris[t + 2]); }
+  return [...groups.values()];
+}
+
 function signedVolume(pos, tris) {
   let v = 0;
   for (let t = 0; t < tris.length; t += 3) {
@@ -1150,24 +1181,77 @@ function signedVolume(pos, tris) {
   return v / 6;
 }
 
-function buildPrintMesh({heightMM = 100, base = 'bust', eyes = true, mouth = false} = {}) {
+let manifoldLib = null;
+async function getManifold() {
+  if (!manifoldLib) {
+    const Module = (await import(`./lib/manifold/manifold.js?v=${ASSET_VERSION}`)).default;
+    const wasm = await Module(); wasm.setup(); manifoldLib = wasm;
+  }
+  return manifoldLib;
+}
+
+// Builds the printable solid. eyes: 'merged' | 'sockets'; mouth: 'filled' | 'open'
+async function buildPrintMesh({heightMM = 100, base = 'bust', eyes = 'merged', mouth = 'filled'} = {}) {
   const P = currentVertices();
   const yc = H.meta.cut_heights[base] ?? H.meta.cut_heights.bust;
-  const skinPart = clipAndCap(P, partTris('skin'), yc);
-  const pos = skinPart.pos, shells = [skinPart.tris];
-  const extra = [...(eyes ? ['left_eye', 'right_eye'] : []), ...(mouth ? ['upper_teeth_and_gums', 'lower_teeth_and_gums', 'tongue'] : [])];
-  for (const name of extra) shells.push(fanCap(pos, Array.from(partTris(name))));
-  // every shell must face outwards
+  let skinTris = Array.from(partTris('skin'));
+  if (mouth === 'filled') {   // remove the inner mouth cavity; the lips get closed below
+    const sock = new Uint8Array(H.V); for (const i of H.meta.mouth_sock) sock[i] = 1;
+    const kept = [];
+    for (let t = 0; t < skinTris.length; t += 3) if (!(sock[skinTris[t]] && sock[skinTris[t + 1]] && sock[skinTris[t + 2]])) kept.push(skinTris[t], skinTris[t + 1], skinTris[t + 2]);
+    skinTris = kept;
+  }
+  const skinPart = clipAndCap(P, skinTris, yc);
+  const pos = skinPart.pos;
+  let skin = skinPart.tris;
+  if (mouth === 'filled') skin = capLoops(pos, skin, (i) => [pos[3 * i], pos[3 * i + 1]]);   // seen from the front
+  const shells = [skin];
+  const extra = [...(eyes === 'merged' ? ['left_eye', 'right_eye'] : []), ...(mouth === 'open' ? ['upper_teeth_and_gums', 'lower_teeth_and_gums', 'tongue'] : [])];
+  for (const n of extra) for (const piece of splitShells(Array.from(partTris(n)))) shells.push(fanCap(pos, piece));   // e.g. eyeball + cornea
   for (const tr of shells) if (signedVolume(pos, tr) < 0) for (let t = 0; t < tr.length; t += 3) { const x = tr[t + 1]; tr[t + 1] = tr[t + 2]; tr[t + 2] = x; }
-  const tris = shells.flat();
-  // model (y up, face +z) -> printer (z up, face -y), in mm, standing on z = 0
+  // model (y up, face +z) -> printer mm (z up, face -y), standing on z = 0
   let minY = Infinity, maxY = -Infinity, cx = 0, cz = 0, n = 0;
-  const usedV = new Set(tris);
-  for (const i of usedV) { const y = pos[3 * i + 1]; if (y < minY) minY = y; if (y > maxY) maxY = y; cx += pos[3 * i]; cz += pos[3 * i + 2]; n++; }
+  for (const i of new Set(shells.flat())) { const y = pos[3 * i + 1]; if (y < minY) minY = y; if (y > maxY) maxY = y; cx += pos[3 * i]; cz += pos[3 * i + 2]; n++; }
   cx /= n; cz /= n;
   const k = heightMM / (maxY - minY);
-  const X = (i) => (pos[3 * i] - cx) * k, Y = (i) => -(pos[3 * i + 2] - cz) * k, Z = (i) => Math.max(0, (pos[3 * i + 1] - minY) * k);
-  return {tris, X, Y, Z, loops: skinPart.loops, shells: shells.length, width: 0};
+  const nv = pos.length / 3, mm = new Float32Array(nv * 3);
+  for (let i = 0; i < nv; i++) { mm[3 * i] = (pos[3 * i] - cx) * k; mm[3 * i + 1] = -(pos[3 * i + 2] - cz) * k; mm[3 * i + 2] = Math.max(0, (pos[3 * i + 1] - minY) * k); }
+  // Boolean union of all parts into ONE solid. Eyeballs (and teeth/tongue)
+  // sit in their sockets with a small gap, so they'd print as loose pieces:
+  // grow each one a little around its own centre until it joins the head.
+  const M = await getManifold();
+  const toManifold = (tr, scale = 1) => {
+    const used = [...new Set(tr)], remap = new Map(used.map((v, j) => [v, j]));
+    const c = [0, 0, 0];
+    for (const v of used) for (let q = 0; q < 3; q++) c[q] += mm[3 * v + q] / used.length;
+    const vp = new Float32Array(used.length * 3);
+    used.forEach((v, j) => { for (let q = 0; q < 3; q++) vp[3 * j + q] = c[q] + (mm[3 * v + q] - c[q]) * scale; });
+    const mesh = new M.Mesh({numProp: 3, vertProperties: vp, triVerts: Uint32Array.from(tr, (v) => remap.get(v))});
+    mesh.merge();
+    const m = new M.Manifold(mesh);
+    if (m.status() !== 'NoError') { m.delete?.(); throw new Error(m.status()); }
+    return m;
+  };
+  const bodies = (m) => { const parts = m.decompose(); const n = parts.length; parts.forEach((x) => x.delete?.()); return n; };
+  let solid = toManifold(shells[0]);
+  const skipped = [], grown = [];
+  for (let idx = 1; idx < shells.length; idx++) {
+    let joined = null;
+    for (const f of [1, 1.03, 1.06, 1.1, 1.15]) {
+      let part;
+      try { part = toManifold(shells[idx], f); } catch (e) { console.warn('part', idx, 'is not a closed solid:', e.message); break; }
+      const u = M.Manifold.union(solid, part); part.delete?.();
+      if (window.__stlDebug) console.log('STLDBG part', idx, 'scale', f, 'bodies before', bodies(solid), 'after', bodies(u));
+      if (bodies(u) === bodies(solid)) { joined = u; if (f > 1) grown.push(Math.round((f - 1) * 100)); break; }
+      u.delete?.();
+    }
+    if (joined) { solid.delete?.(); solid = joined; } else skipped.push(idx);
+  }
+  const out = solid.getMesh();
+  const info = {genus: solid.genus(), volume: solid.volume(), parts: bodies(solid), skipped, grown};
+  solid.delete?.();
+  const vp = out.vertProperties, np = out.numProp, tv = out.triVerts;
+  return {tris: tv, X: (i) => vp[i * np], Y: (i) => vp[i * np + 1], Z: (i) => vp[i * np + 2], info};
 }
 
 function writeSTL(mesh) {
@@ -1188,24 +1272,29 @@ function writeSTL(mesh) {
   return buf;
 }
 
-function exportSTL() {
+async function exportSTL() {
   const opts = {heightMM: Math.max(10, Math.min(1000, Number($('stlHeight').value) || 100)), base: $('stlBase').value,
-                eyes: $('stlEyes').checked, mouth: $('stlMouth').checked};
-  const mesh = buildPrintMesh(opts);
+                eyes: $('stlEyes').value, mouth: $('stlMouth').value};
+  let mesh;
+  try { mesh = await buildPrintMesh(opts); }
+  catch (e) { console.error(e); $('stlStatus').textContent = `Export failed: ${e.message}`; return; }
   const blob = new Blob([writeSTL(mesh)], {type: 'model/stl'});
   const a = document.createElement('a');
   a.download = `gnm-head-${opts.heightMM}mm-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.stl`;
   a.href = URL.createObjectURL(blob); a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-  $('stlStatus').textContent = `Saved ${(mesh.tris.length / 3).toLocaleString()} triangles, ${(blob.size / 1e6).toFixed(1)} MB. ` +
-    `Closed solid with a flat base, ${opts.heightMM} mm tall.`;
-  window.__lastSTL = {blob, opts};
+  const {info} = mesh;
+  $('stlStatus').textContent = `Saved ${(mesh.tris.length / 3).toLocaleString()} triangles, ${(blob.size / 1e6).toFixed(1)} MB, ` +
+    `${opts.heightMM} mm tall. ${info.parts === 1 ? 'One solid' : `${info.parts} solids`}, ${(info.volume / 1000).toFixed(0)} cm³ of material.` +
+    (info.grown.length ? ` Eyes/teeth enlarged ${Math.max(...info.grown)}% so they join the head.` : '') +
+    (info.skipped.length ? ` (${info.skipped.length} part(s) left out: they wouldn't join the head)` : '');
+  window.__lastSTL = {blob, opts, info};
 }
 function initSTL() {
   $('btnSTL').onclick = (e) => { e.stopPropagation(); $('stlMenu').hidden = !$('stlMenu').hidden; $('outMenu').hidden = true; };
   $('stlMenu').addEventListener('click', (e) => e.stopPropagation());
   document.addEventListener('click', () => { $('stlMenu').hidden = true; });
-  $('stlGo').onclick = () => { $('stlStatus').textContent = 'Building…'; setTimeout(exportSTL, 20); };
+  $('stlGo').onclick = () => { $('stlStatus').textContent = 'Building one solid…'; setTimeout(exportSTL, 20); };
 }
 
 // --------------------------------------------------------------------------

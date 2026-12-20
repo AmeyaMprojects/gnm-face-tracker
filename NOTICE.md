@@ -8,3 +8,4 @@
   identity components, stored as 8-bit values with one scale per component.
 - **LiteRT.js** (`lib/`) — © Google LLC, Apache License 2.0.
   https://www.npmjs.com/package/@litertjs/core
+- **Manifold** (`lib/manifold/`) — Apache License 2.0. https://github.com/elalish/manifold

@@ -166,11 +166,13 @@
       <span class="odim" style="width:70px">Height</span><input id="stlHeight" type="number" value="100" min="10" max="1000" class="oport"> <span class="odim">mm</span></div>
       <div class="ofields"><span class="odim" style="width:70px">Base</span>
         <select id="stlBase"><option value="bust">Bust (cut at shoulders)</option><option value="neck">Head & neck</option></select></div>
-      <div class="ofields"><label class="ochk"><input type="checkbox" id="stlEyes" checked> Eyeballs</label>
-        <label class="ochk"><input type="checkbox" id="stlMouth"> Teeth & tongue <span class="odim">(open mouth)</span></label></div>
+      <div class="ofields"><span class="odim" style="width:70px">Eyes</span>
+        <select id="stlEyes"><option value="merged">Eyeballs merged in</option><option value="sockets">Empty sockets</option></select></div>
+      <div class="ofields"><span class="odim" style="width:70px">Mouth</span>
+        <select id="stlMouth"><option value="filled">Filled (solid lips)</option><option value="open">Open, with teeth & tongue</option></select></div>
     </div>
     <button id="stlGo" class="primary">Download STL</button>
-    <div id="stlStatus" class="ostatus">A closed solid with a flat base, upright (Z up), in millimetres. Freeze the face first to export a tracked expression.</div>
+    <div id="stlStatus" class="ostatus">One closed solid with a flat base, upright (Z up), in millimetres. Freeze the face first to export a tracked expression.</div>
   </div>
   <span class="grow"></span>
   <label class="tog" title="Stream head pose and 68 blendshapes to the relay, which sends them on as OSC / UDP"><input type="checkbox" id="tSend"> Send to apps</label>
@@ -281,6 +283,6 @@
     GNM is © Google, Apache 2.0.</p>
   </details>
 </main>
-<script type="module" src="app.js?v=1.7.0"></script>
+<script type="module" src="app.js?v=1.8.0"></script>
 </body>
 </html>
