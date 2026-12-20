@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GNM Face Tracker</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Cellipse cx=%2216%22 cy=%2216%22 rx=%2210%22 ry=%2213%22 fill=%22none%22 stroke=%22%23ffb547%22 stroke-width=%222.5%22/%3E%3Ccircle cx=%2212%22 cy=%2214%22 r=%221.8%22 fill=%22%23ffb547%22/%3E%3Ccircle cx=%2220%22 cy=%2214%22 r=%221.8%22 fill=%22%23ffb547%22/%3E%3Cpath d=%22M11 21q5 4 10 0%22 fill=%22none%22 stroke=%22%23ffb547%22 stroke-width=%222%22/%3E%3C/svg%3E">
+<script>
+  // Cross-origin isolation (needed for multi-threaded inference) via a
+  // service worker, because GitHub Pages can't send the headers itself.
+  (function () {
+    if (self.crossOriginIsolated || !('serviceWorker' in navigator)) return;
+    if (!window.isSecureContext) return;
+    const KEY = 'coi-reloaded';
+    navigator.serviceWorker.register('coi-sw.js').then((reg) => {
+      if (sessionStorage.getItem(KEY)) return;  // avoid reload loops
+      const reload = () => { sessionStorage.setItem(KEY, '1'); location.reload(); };
+      if (reg.active && navigator.serviceWorker.controller) reload();
+      else navigator.serviceWorker.addEventListener('controllerchange', reload);
+    }).catch(() => {});
+  })();
+</script>
+<style>
+  :root {
+    --bg: #0d0f12; --panel: #15181d; --line: #262b33; --text: #e7e9ee;
+    --dim: #8a93a3; --accent: #ffb547; --accent2: #7cc4ff; --bad: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 14px; padding: 14px 20px 10px;
+    border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: .2px; }
+  header .sub { color: var(--dim); font-size: 13px; }
+  header a { color: var(--accent2); text-decoration: none; }
+  main { padding: 14px 20px 24px; max-width: 1500px; margin: 0 auto; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-bottom: 12px; }
+  button, select { background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { border-color: #3a414c; }
+  button.primary { background: var(--accent); color: #1b1300; border-color: var(--accent); font-weight: 650; }
+  button:disabled { opacity: .45; cursor: default; }
+  label.tog { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
+    border: 1px solid var(--line); border-radius: 8px; background: var(--panel); cursor: pointer;
+    user-select: none; }
+  label.tog input { accent-color: var(--accent); margin: 0; }
+  .sep { width: 1px; height: 24px; background: var(--line); margin: 0 2px; }
+  #stage { display: grid; grid-template-columns: 1fr 1fr; gap: 0; position: relative;
+    background: #000; border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+    width: min(100%, calc(2 * var(--arn, 1.7778) * 74vh)); margin: 0 auto; }
+  #stage.nopanel { grid-template-columns: 1fr; width: min(100%, calc(var(--arn, 1.7778) * 74vh)); }
+  .pane { position: relative; aspect-ratio: var(--ar, 16/9); overflow: hidden; }
+  #videoPane video, #videoPane canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #videoPane video { object-fit: fill; }
+  .mirror { transform: scaleX(-1); }
+  #glCanvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+  #panelPane { background: radial-gradient(ellipse at 50% 40%, #1b2028 0%, #0b0d10 70%); }
+  #stage.nopanel #panelPane { display: none; }
+  .hud { position: absolute; left: 10px; top: 8px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #fff; text-shadow: 0 1px 2px #000, 0 0 4px #000; pointer-events: none; white-space: pre; }
+  .panelLabel { position: absolute; right: 12px; bottom: 8px; color: var(--dim); font-size: 12px; }
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 14px; background: rgba(8,10,13,.88); z-index: 5; text-align: center; padding: 20px; }
+  #overlay.hidden { display: none; }
+  .progress { width: min(420px, 80%); height: 8px; background: #222831; border-radius: 6px; overflow: hidden; }
+  .progress > div { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+  #loadText { color: var(--dim); font-size: 13px; min-height: 1.4em; }
+  #err { color: var(--bad); max-width: 640px; white-space: pre-wrap; }
+  .info { color: var(--dim); font-size: 12.5px; margin-top: 12px; display: flex; gap: 18px; flex-wrap: wrap; }
+  .info b { color: var(--text); font-weight: 600; }
+  details { margin-top: 14px; color: var(--dim); font-size: 13px; }
+  details summary { cursor: pointer; color: var(--text); }
+  @media (max-width: 800px) { #stage { grid-template-columns: 1fr; width: min(100%, calc(var(--arn, 1.7778) * 44vh)); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>GNM Face Tracker</h1>
+  <span class="sub">Live webcam face tracking with Google's
+    <a href="https://github.com/google/gnm" target="_blank" rel="noopener">GNM</a>
+    head model. Everything runs in your browser; no video leaves your computer.</span>
+</header>
+<main>
+  <div class="bar">
+    <button id="btnCam" class="primary" disabled>Start webcam</button>
+    <button id="btnSample" disabled>Try sample video</button>
+    <select id="camSelect" title="Camera" hidden></select>
+    <span class="sep"></span>
+    <label class="tog"><input type="checkbox" id="tLandmarks" checked> Landmarks</label>
+    <label class="tog"><input type="checkbox" id="tMesh"> Mesh on face</label>
+    <label class="tog"><input type="checkbox" id="tPanel" checked> 3D head</label>
+    <label class="tog"><input type="checkbox" id="tMirror" checked> Mirror</label>
+    <label class="tog"><input type="checkbox" id="tExpr" checked> Expressions</label>
+    <span class="sep"></span>
+    <button id="btnCalib" disabled title="Look straight at the camera with a neutral face">Recalibrate face</button>
+    <button id="btnShot" disabled>Save image</button>
+  </div>
+
+  <div id="stage">
+    <div class="pane" id="videoPane">
+      <video id="video" playsinline muted></video>
+      <canvas id="lmCanvas"></canvas>
+      <div class="hud" id="hud"></div>
+    </div>
+    <div class="pane" id="panelPane">
+      <div class="panelLabel">GNM Head</div>
+    </div>
+    <canvas id="glCanvas"></canvas>
+    <div id="overlay">
+      <div id="loadTitle" style="font-size:16px;font-weight:600">Loading models…</div>
+      <div class="progress"><div id="loadBar"></div></div>
+      <div id="loadText"></div>
+      <div id="err"></div>
+    </div>
+  </div>
+
+  <div class="info">
+    <span>Speed: <b id="iFps">–</b></span>
+    <span>Landmarks: <b id="iLm">–</b></span>
+    <span>Fit: <b id="iFit">–</b></span>
+    <span>Runs on: <b id="iBackend">–</b></span>
+    <span>Head: <b id="iPose">–</b></span>
+  </div>
+
+  <details>
+    <summary>How it works</summary>
+    <p>Each frame, GNM's landmark model (<code>edge_xxs</code>, run with LiteRT.js)
+    finds 729 points on your face. The GNM Head model is then fitted to them:
+    head pose, and the eye and mouth expressions. For the first couple of
+    seconds it also learns the shape of your head, so look straight at the
+    camera with a neutral face, or press <i>Recalibrate face</i>.</p>
+    <p>First visit downloads about 60&nbsp;MB of models; after that your browser caches them.
+    GNM is © Google, Apache 2.0.</p>
+  </details>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

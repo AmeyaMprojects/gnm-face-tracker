@@ -1,0 +1,805 @@
+// GNM Face Tracker: live webcam face tracking with Google's GNM in the browser.
+//   1. GNM landmark model (edge_xxs, LiteRT.js) -> 729 face points per frame.
+//   2. Head pose: Gauss-Newton on the GNM Head landmark vertices (perspective).
+//   3. Expression (+ head shape during calibration): regularised Gauss-Newton
+//      on the GNM expression / identity coefficients.
+//   4. WebGL2 renders the GNM Head mesh; blendshapes are applied on the GPU.
+import {loadLiteRt, loadAndCompile, Tensor} from './lib/litert.js';
+
+const params = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const ROI = 448;
+const NO_FACE_SIGMA = 0.05;       // median normalised sigma above this = no face
+const EXPAND = 0.2;               // ROI expansion factor (from model metadata)
+const CALIB_FRAMES = 60;
+const EXPR_REG = 3e-5, ID_REG = 3e-5, DAMP = 1e-5;
+
+// --------------------------------------------------------------------------
+// Loading
+// --------------------------------------------------------------------------
+const files = {
+  meta: ['models/head_meta.json', 33e3],
+  template: ['models/head_template.bin', 214e3],
+  tris: ['models/head_tris.bin', 203e3],
+  expr: ['models/head_expr.bin', 18.7e6],
+  id: ['models/head_id.bin', 9.1e6],
+  fitM: ['models/head_fitM.bin', 6.5e6],
+  tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
+};
+const totalBytes = Object.values(files).reduce((a, f) => a + f[1], 0);
+const loaded = {};
+function setProgress() {
+  const got = Object.values(loaded).reduce((a, b) => a + b, 0);
+  $('loadBar').style.width = `${Math.min(100, (100 * got) / totalBytes).toFixed(1)}%`;
+  $('loadText').textContent = `${(got / 1e6).toFixed(1)} / ${(totalBytes / 1e6).toFixed(0)} MB`;
+}
+async function fetchBuf(key) {
+  const [url] = files[key];
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Could not load ${url} (${res.status})`);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let n = 0;
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    chunks.push(value); n += value.length; loaded[key] = n; setProgress();
+  }
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const c of chunks) { out.set(c, o); o += c.length; }
+  return out.buffer;
+}
+
+// --------------------------------------------------------------------------
+// Landmark model (LiteRT.js) with WebGPU self-test and CPU fallback
+// --------------------------------------------------------------------------
+let model = null, backendName = '';
+async function initModel(tfliteBuf) {
+  $('loadTitle').textContent = 'Starting the face model…';
+  let threads = false;
+  if (self.crossOriginIsolated && params.get('threads') !== '0') {
+    try { await loadLiteRt('./lib/wasm/', {threads: true}); threads = true; }
+    catch (e) { console.warn('threaded runtime unavailable:', e.message); }
+  }
+  if (!threads) await loadLiteRt('./lib/wasm/');
+  const bytes = new Uint8Array(tfliteBuf);
+  const want = params.get('backend');
+  if (want !== 'wasm' && 'gpu' in navigator) {
+    try {
+      const m = await loadAndCompile(bytes.slice(), {accelerator: 'webgpu'});
+      if (await selfTest(m)) { model = m; backendName = 'GPU (WebGPU)'; return; }
+      console.warn('WebGPU results did not match the reference; using CPU.');
+      try { m.delete?.(); } catch {}
+    } catch (e) { console.warn('WebGPU unavailable:', e.message); }
+  }
+  model = await loadAndCompile(bytes, {accelerator: 'wasm'});
+  backendName = threads ? `CPU (${navigator.hardwareConcurrency} threads)` : 'CPU (1 thread)';
+}
+async function selfTest(m) {
+  const img = new Image(); img.src = 'selftest/crop.png'; await img.decode();
+  const c = new OffscreenCanvas(ROI, ROI); const g = c.getContext('2d');
+  g.drawImage(img, 0, 0);
+  const rgb = rgbaToRgb(g.getImageData(0, 0, ROI, ROI).data);
+  const ref = await (await fetch('selftest/ref.json')).json();
+  const {px} = await runModel(m, rgb);
+  let maxd = 0;
+  for (let i = 0; i < 729; i++) for (let j = 0; j < 2; j++) maxd = Math.max(maxd, Math.abs(px[i * 2 + j] - ref.pixel[i][j]));
+  console.log('WebGPU self-test max diff (px):', maxd);
+  return maxd < 3;
+}
+function rgbaToRgb(d) {
+  const out = new Uint8Array((d.length / 4) * 3);
+  for (let i = 0, j = 0; i < d.length; i += 4) { out[j++] = d[i]; out[j++] = d[i + 1]; out[j++] = d[i + 2]; }
+  return out;
+}
+async function runModel(m, rgb) {
+  const input = new Tensor(rgb, [1, ROI, ROI, 3]);
+  const outs = await m.run([input]);
+  input.delete();
+  let px = null, va = null;
+  for (const t of outs) {
+    const w = await t.moveTo('wasm');
+    const a = w.toTypedArray().slice();
+    w.delete(); t.delete?.();
+    if (a.length === 1458) px = a; else va = a;
+  }
+  return {px, va};
+}
+
+// --------------------------------------------------------------------------
+// ROI handling (port of gnm.prediction ROI: square framing + expansion)
+// --------------------------------------------------------------------------
+function squareRoi(x0, y0, x1, y1, expand) {
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  const s = Math.max(x1 - x0, y1 - y0) * (1 + expand);
+  return {x: cx - s / 2, y: cy - s / 2, size: s};
+}
+const roiCanvas = new OffscreenCanvas(ROI, ROI);
+const roiCtx = roiCanvas.getContext('2d', {willReadFrequently: true});
+function cropRoi(src, roi) {
+  const k = ROI / roi.size;
+  roiCtx.setTransform(1, 0, 0, 1, 0, 0);
+  roiCtx.fillStyle = '#000'; roiCtx.fillRect(0, 0, ROI, ROI);
+  roiCtx.imageSmoothingEnabled = true; roiCtx.imageSmoothingQuality = 'high';
+  roiCtx.setTransform(k, 0, 0, k, -roi.x * k, -roi.y * k);
+  roiCtx.drawImage(src, 0, 0);
+  return rgbaToRgb(roiCtx.getImageData(0, 0, ROI, ROI).data);
+}
+async function predict(src, roi) {
+  const {px, va} = await runModel(model, cropRoi(src, roi));
+  const k = roi.size / ROI;
+  const pts = new Float64Array(1458);
+  for (let i = 0; i < 729; i++) { pts[2 * i] = px[2 * i] * k + roi.x; pts[2 * i + 1] = px[2 * i + 1] * k + roi.y; }
+  const sig = new Float64Array(729);
+  for (let i = 0; i < 729; i++) sig[i] = Math.sqrt(Math.max(va[i], 0)) / ROI;
+  const sorted = Array.from(sig).sort((a, b) => a - b);
+  return {pts, sig, medSigma: sorted[364]};
+}
+function bbox(pts) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < 729; i++) {
+    const x = pts[2 * i], y = pts[2 * i + 1];
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  return [x0, y0, x1, y1];
+}
+function iou(a, b) {
+  const ix = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+  const iy = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+  const inter = ix * iy, ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter;
+  return ua > 0 ? inter / ua : 0;
+}
+
+// Online tracker: detect on the full frame (iteratively), then follow.
+const tracker = {
+  roi: null,
+  async step(src, w, h) {
+    if (!this.roi) {
+      let roi = squareRoi(0, 0, w, h, 0), prevBox = null, pred = null;
+      for (let s = 0; s < 3; s++) {
+        pred = await predict(src, roi);
+        if (!(pred.medSigma < NO_FACE_SIGMA * 2)) return null;
+        const b = bbox(pred.pts);
+        if (b[2] - b[0] < 8 || b[3] - b[1] < 8) return null;
+        roi = squareRoi(...b, EXPAND);
+        if (prevBox && iou(prevBox, b) > 0.95) break;
+        prevBox = b;
+      }
+      pred = await predict(src, roi);
+      if (!(pred.medSigma < NO_FACE_SIGMA)) return null;
+      this.roi = squareRoi(...bbox(pred.pts), EXPAND);
+      return pred;
+    }
+    const pred = await predict(src, this.roi);
+    if (!(pred.medSigma < NO_FACE_SIGMA)) { this.roi = null; return null; }
+    const b = bbox(pred.pts);
+    if (b[2] - b[0] < 8) { this.roi = null; return null; }
+    this.roi = squareRoi(...b, EXPAND);
+    return pred;
+  },
+};
+
+// --------------------------------------------------------------------------
+// GNM Head data + live fitter
+// --------------------------------------------------------------------------
+let H = null;       // head data
+function setupHead(buf) {
+  const meta = JSON.parse(new TextDecoder().decode(buf.meta));
+  const V = meta.num_vertices, NE = meta.num_expr, NI = meta.num_id;
+  const idx = meta.landmark_indices, L = idx.length, P = NE + NI;
+  const T = new Float32Array(buf.template);
+  const exprQ = new Int8Array(buf.expr), idQ = new Int8Array(buf.id);
+  const se = Float64Array.from(meta.expr_scale), si = Float64Array.from(meta.id_scale);
+  // Landmark-only bases: B[p][l][c], expression rows first, then identity.
+  const B = new Float64Array(P * L * 3);
+  for (let p = 0; p < P; p++) {
+    const q = p < NE ? exprQ : idQ, k = p < NE ? p : p - NE, sc = p < NE ? se[k] : si[k];
+    const off = k * V * 3;
+    for (let l = 0; l < L; l++) {
+      const v = idx[l] * 3, o = (p * L + l) * 3;
+      B[o] = q[off + v] * sc; B[o + 1] = q[off + v + 1] * sc; B[o + 2] = q[off + v + 2] * sc;
+    }
+  }
+  const lmT = new Float64Array(L * 3);
+  for (let l = 0; l < L; l++) for (let c = 0; c < 3; c++) lmT[l * 3 + c] = T[idx[l] * 3 + c];
+  const cm = [0, 0, 0];
+  for (let l = 0; l < L; l++) for (let c = 0; c < 3; c++) cm[c] += lmT[l * 3 + c] / L;
+  let xr = [Infinity, -Infinity];
+  for (let l = 0; l < L; l++) { xr[0] = Math.min(xr[0], lmT[l * 3]); xr[1] = Math.max(xr[1], lmT[l * 3]); }
+  H = {meta, V, NE, NI, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm,
+       lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
+       tris: new Uint16Array(buf.tris), conn: meta.connectivity};
+}
+
+const fit = {
+  R: null, t: null, beta: null, alpha: null, calib: 0, K: null,
+  reset() { this.R = null; this.t = null; },
+  init() {
+    this.beta = new Float64Array(H.NE); this.alpha = new Float64Array(H.NI);
+    this.X = new Float64Array(H.L * 3); this.calib = 0;
+  },
+  recalibrate() { this.alpha.fill(0); this.calib = 0; renderer.setIdentity(this.alpha); },
+  setCamera(w, h) { const f = Math.max(w, h); this.K = {f, cx: w / 2, cy: h / 2}; },
+  points() {   // current shape at the landmark vertices
+    const {L, NE, NI, B, lmT} = H, X = this.X, P = NE + NI;
+    X.set(lmT);
+    const n = L * 3;
+    for (let p = 0; p < P; p++) {
+      const c = p < NE ? this.beta[p] : this.alpha[p - NE];
+      if (c === 0) continue;
+      const o = p * n;
+      for (let i = 0; i < n; i++) X[i] += c * B[o + i];
+    }
+    return X;
+  },
+  initPose(obs) {
+    const {f, cx, cy} = this.K;
+    const [x0, y0, x1, y1] = bbox(obs);
+    const Z = (f * H.lmWidth) / Math.max(x1 - x0, 1);
+    let mx = 0, my = 0;
+    for (let i = 0; i < 729; i++) { mx += obs[2 * i] / 729; my += obs[2 * i + 1] / 729; }
+    this.R = [1, 0, 0, 0, -1, 0, 0, 0, -1];   // face (+z) towards the camera
+    const pc = [((mx - cx) * Z) / f, ((my - cy) * Z) / f, Z];
+    const Rc = mat3vec(this.R, H.cm);
+    this.t = [pc[0] - Rc[0], pc[1] - Rc[1], pc[2] - Rc[2]];
+  },
+  solvePose(obs, X, iters, faceScale) {
+    const {f, cx, cy} = this.K;
+    const delta = 0.02 * faceScale;   // Huber threshold in pixels
+    for (let it = 0; it < iters; it++) {
+      const A = new Float64Array(36), g = new Float64Array(6);
+      const R = this.R, t = this.t;
+      for (let l = 0; l < 729; l++) {
+        const X0 = X[3 * l], X1 = X[3 * l + 1], X2 = X[3 * l + 2];
+        const qx = R[0] * X0 + R[1] * X1 + R[2] * X2;
+        const qy = R[3] * X0 + R[4] * X1 + R[5] * X2;
+        const qz = R[6] * X0 + R[7] * X1 + R[8] * X2;
+        const xc = qx + t[0], yc = qy + t[1], z = Math.max(qz + t[2], 1e-6);
+        const ru = obs[2 * l] - (f * xc / z + cx), rv = obs[2 * l + 1] - (f * yc / z + cy);
+        const rn = Math.hypot(ru, rv);
+        const w = rn > delta ? delta / rn : 1;
+        // d(u,v)/dXc
+        const a0 = f / z, a2 = -f * xc / (z * z), b1 = f / z, b2 = -f * yc / (z * z);
+        // dXc/domega = -[q]x  -> rows: [0, qz, -qy], [-qz, 0, qx], [qy, -qx, 0]
+        const ju = [a0 * 0 + a2 * qy, a0 * qz + a2 * -qx, a0 * -qy + a2 * 0, a0, 0, a2];
+        const jv = [b1 * -qz + b2 * qy, b1 * 0 + b2 * -qx, b1 * qx + b2 * 0, 0, b1, b2];
+        for (let i = 0; i < 6; i++) {
+          g[i] += w * (ju[i] * ru + jv[i] * rv);
+          for (let j = i; j < 6; j++) A[i * 6 + j] += w * (ju[i] * ju[j] + jv[i] * jv[j]);
+        }
+      }
+      for (let i = 0; i < 6; i++) { for (let j = 0; j < i; j++) A[i * 6 + j] = A[j * 6 + i]; A[i * 7] *= 1.0001; A[i * 7] += 1e-9; }
+      const d = solveDense(A, g, 6);
+      if (!d) return false;
+      this.R = matmul3(rodrigues([d[0], d[1], d[2]]), this.R);
+      this.t = [this.t[0] + d[3], this.t[1] + d[4], this.t[2] + d[5]];
+      if (!(this.t[2] > 0) || !isFinite(this.t[2])) return false;
+    }
+    return true;
+  },
+  solveShape(obs, faceScale, withId) {
+    const {L, NE, NI, B, M} = H, Pfull = NE + NI, P = withId ? Pfull : NE;
+    const {f, cx, cy} = this.K, R = this.R, t = this.t;
+    const X = this.points();
+    // residuals in face units, rotated back into model space
+    const wv = new Float64Array(L * 3);
+    let zs = 0;
+    for (let l = 0; l < L; l++) {
+      const X0 = X[3 * l], X1 = X[3 * l + 1], X2 = X[3 * l + 2];
+      const xc = R[0] * X0 + R[1] * X1 + R[2] * X2 + t[0];
+      const yc = R[3] * X0 + R[4] * X1 + R[5] * X2 + t[1];
+      const z = Math.max(R[6] * X0 + R[7] * X1 + R[8] * X2 + t[2], 1e-6);
+      zs += z;
+      const ru = (obs[2 * l] - (f * xc / z + cx)) / faceScale;
+      const rv = (obs[2 * l + 1] - (f * yc / z + cy)) / faceScale;
+      wv[3 * l] = R[0] * ru + R[3] * rv; wv[3 * l + 1] = R[1] * ru + R[4] * rv; wv[3 * l + 2] = R[2] * ru + R[5] * rv;
+    }
+    const s = f / (zs / L) / faceScale;   // weak-perspective scale, face units
+    const g = new Float64Array(P);
+    const n = L * 3;
+    for (let p = 0; p < P; p++) {
+      let acc = 0; const o = p * n;
+      for (let i = 0; i < n; i++) acc += B[o + i] * wv[i];
+      g[p] = s * acc;
+    }
+    // H = s^2 * sum_l B_l^T (I - r r^T) B_l, from precomputed M_ij blocks
+    const r0 = R[6], r1 = R[7], r2 = R[8], s2 = s * s, PP = Pfull * Pfull;
+    const c00 = s2 * (1 - r0 * r0), c11 = s2 * (1 - r1 * r1), c22 = s2 * (1 - r2 * r2);
+    const c01 = -s2 * r0 * r1, c02 = -s2 * r0 * r2, c12 = -s2 * r1 * r2;
+    const A = new Float64Array(P * P);
+    for (let p = 0; p < P; p++) {
+      const rp = p * Pfull;
+      for (let q = p; q < P; q++) {
+        const pq = rp + q, qp = q * Pfull + p;
+        const v = c00 * M[pq] + c11 * M[PP + pq] + c22 * M[2 * PP + pq]
+          + c01 * (M[3 * PP + pq] + M[3 * PP + qp]) + c02 * (M[4 * PP + pq] + M[4 * PP + qp])
+          + c12 * (M[5 * PP + pq] + M[5 * PP + qp]);
+        A[p * P + q] = v; A[q * P + p] = v;
+      }
+    }
+    for (let p = 0; p < P; p++) {
+      const isE = p < NE, reg = isE ? EXPR_REG : ID_REG, cur = isE ? this.beta[p] : this.alpha[p - NE];
+      A[p * P + p] += reg + DAMP;
+      g[p] -= reg * cur;
+    }
+    const d = cg(A, g, P, 60);
+    for (let p = 0; p < P; p++) {
+      const dv = Math.max(-1.5, Math.min(1.5, d[p]));
+      if (p < NE) this.beta[p] = Math.max(-4, Math.min(4, this.beta[p] + dv));
+      else this.alpha[p - NE] = Math.max(-4, Math.min(4, this.alpha[p - NE] + dv));
+    }
+  },
+  step(obs, doExpr) {
+    const [x0, y0, x1, y1] = bbox(obs);
+    const faceScale = Math.max(Math.hypot(x1 - x0, y1 - y0), 1);
+    let iters = 3;
+    if (!this.R) { this.initPose(obs); iters = 15; }
+    if (!this.solvePose(obs, this.points(), iters, faceScale)) { this.reset(); return false; }
+    if (doExpr) {
+      const calibrating = this.calib < CALIB_FRAMES;
+      this.solveShape(obs, faceScale, calibrating);
+      if (calibrating) {
+        this.calib++;
+        if (this.calib % 10 === 0 || this.calib === CALIB_FRAMES) renderer.setIdentity(this.alpha);
+      }
+      this.solvePose(obs, this.points(), 2, faceScale);
+    }
+    return true;
+  },
+  rms(obs) {
+    const {f, cx, cy} = this.K, R = this.R, t = this.t, X = this.points();
+    let s = 0;
+    for (let l = 0; l < 729; l++) {
+      const p = mat3vec(R, [X[3 * l], X[3 * l + 1], X[3 * l + 2]]);
+      const z = p[2] + t[2];
+      const du = obs[2 * l] - (f * (p[0] + t[0]) / z + cx), dv = obs[2 * l + 1] - (f * (p[1] + t[1]) / z + cy);
+      s += du * du + dv * dv;
+    }
+    return Math.sqrt(s / 729);
+  },
+};
+
+// small linear algebra helpers
+function mat3vec(R, v) { return [R[0] * v[0] + R[1] * v[1] + R[2] * v[2], R[3] * v[0] + R[4] * v[1] + R[5] * v[2], R[6] * v[0] + R[7] * v[1] + R[8] * v[2]]; }
+function matmul3(a, b) {
+  const o = new Array(9);
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) o[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+  return o;
+}
+function rodrigues(w) {
+  const th = Math.hypot(w[0], w[1], w[2]);
+  if (th < 1e-12) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const k = [w[0] / th, w[1] / th, w[2] / th], s = Math.sin(th), c = 1 - Math.cos(th);
+  const K = [0, -k[2], k[1], k[2], 0, -k[0], -k[1], k[0], 0];
+  const K2 = matmul3(K, K);
+  return [0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => (i % 4 === 0 ? 1 : 0) + s * K[i] + c * K2[i]);
+}
+function rotToVec(R) {   // rotation matrix -> axis-angle (for smoothing)
+  const c = Math.max(-1, Math.min(1, (R[0] + R[4] + R[8] - 1) / 2)), th = Math.acos(c);
+  if (th < 1e-9) return [0, 0, 0];
+  const k = th / (2 * Math.sin(th));
+  return [(R[7] - R[5]) * k, (R[2] - R[6]) * k, (R[3] - R[1]) * k];
+}
+function solveDense(A, b, n) {
+  const M = Float64Array.from(A), x = Float64Array.from(b);
+  for (let i = 0; i < n; i++) {
+    let piv = i;
+    for (let r = i + 1; r < n; r++) if (Math.abs(M[r * n + i]) > Math.abs(M[piv * n + i])) piv = r;
+    if (Math.abs(M[piv * n + i]) < 1e-15) return null;
+    if (piv !== i) {
+      for (let c = 0; c < n; c++) { const tmp = M[i * n + c]; M[i * n + c] = M[piv * n + c]; M[piv * n + c] = tmp; }
+      const tmp = x[i]; x[i] = x[piv]; x[piv] = tmp;
+    }
+    for (let r = i + 1; r < n; r++) {
+      const fct = M[r * n + i] / M[i * n + i];
+      if (!fct) continue;
+      for (let c = i; c < n; c++) M[r * n + c] -= fct * M[i * n + c];
+      x[r] -= fct * x[i];
+    }
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    let s = x[i];
+    for (let c = i + 1; c < n; c++) s -= M[i * n + c] * x[c];
+    x[i] = s / M[i * n + i];
+  }
+  return x;
+}
+function cg(A, b, n, iters) {   // Jacobi-preconditioned conjugate gradient
+  const x = new Float64Array(n), r = Float64Array.from(b), z = new Float64Array(n), p = new Float64Array(n), Ap = new Float64Array(n);
+  const dinv = new Float64Array(n);
+  for (let i = 0; i < n; i++) dinv[i] = 1 / A[i * n + i];
+  for (let i = 0; i < n; i++) { z[i] = r[i] * dinv[i]; p[i] = z[i]; }
+  let rz = 0; for (let i = 0; i < n; i++) rz += r[i] * z[i];
+  const tol = 1e-10 * Math.max(rz, 1e-30);
+  for (let k = 0; k < iters; k++) {
+    for (let i = 0; i < n; i++) { let s = 0; const o = i * n; for (let j = 0; j < n; j++) s += A[o + j] * p[j]; Ap[i] = s; }
+    let pAp = 0; for (let i = 0; i < n; i++) pAp += p[i] * Ap[i];
+    if (!(pAp > 0)) break;
+    const al = rz / pAp;
+    for (let i = 0; i < n; i++) { x[i] += al * p[i]; r[i] -= al * Ap[i]; }
+    let rz2 = 0; for (let i = 0; i < n; i++) { z[i] = r[i] * dinv[i]; rz2 += r[i] * z[i]; }
+    if (rz2 < tol) break;
+    const be = rz2 / rz; rz = rz2;
+    for (let i = 0; i < n; i++) p[i] = z[i] + be * p[i];
+  }
+  return x;
+}
+function eulerDeg(R) {
+  // flip camera axes (x right, y down, z fwd) to (x right, y up, z back)
+  const r = [R[0], R[1], R[2], -R[3], -R[4], -R[5], -R[6], -R[7], -R[8]];
+  const sy = Math.hypot(r[0], r[3]);
+  return {yaw: (Math.atan2(-r[6], sy) * 180) / Math.PI, pitch: (Math.atan2(r[7], r[8]) * 180) / Math.PI,
+          roll: (Math.atan2(r[3], r[0]) * 180) / Math.PI};
+}
+
+class OneEuro {   // smooth when still, responsive when moving
+  constructor(minCutoff, beta) { this.mc = minCutoff; this.beta = beta; this.x = null; }
+  reset() { this.x = null; }
+  static a(cut, dt) { const tau = 1 / (2 * Math.PI * cut); return 1 / (1 + tau / dt); }
+  filter(x, dt) {
+    if (!this.x) { this.x = Float64Array.from(x); this.dx = new Float64Array(x.length); return this.x; }
+    dt = Math.max(dt, 1e-3);
+    const ad = OneEuro.a(1, dt);
+    for (let i = 0; i < x.length; i++) {
+      const dx = (x[i] - this.x[i]) / dt;
+      this.dx[i] = ad * dx + (1 - ad) * this.dx[i];
+      const a = OneEuro.a(this.mc + this.beta * Math.abs(this.dx[i]), dt);
+      this.x[i] = a * x[i] + (1 - a) * this.x[i];
+    }
+    return this.x;
+  }
+}
+
+// --------------------------------------------------------------------------
+// WebGL2 renderer: GPU blendshapes from an RGBA8_SNORM basis texture
+// --------------------------------------------------------------------------
+const VS = `#version 300 es
+precision highp float; precision highp int;
+in vec3 aBase;
+uniform highp sampler2D uBasis;  // RGBA8_SNORM, texel (k*V + v)
+uniform highp sampler2D uCoef;   // R32F, coef[k] (already * scale * 127)
+uniform int uNumExpr, uV;
+uniform mat3 uR; uniform vec3 uT; uniform mat4 uProj;
+out vec3 vPos;
+void main() {
+  vec3 p = aBase;
+  int v = gl_VertexID;
+  for (int k = 0; k < uNumExpr; k++) {
+    float c = texelFetch(uCoef, ivec2(k, 0), 0).r;
+    if (c == 0.0) continue;
+    int i = k * uV + v;
+    p += c * texelFetch(uBasis, ivec2(i & 4095, i >> 12), 0).xyz;
+  }
+  vec3 q = uR * p + uT;
+  vPos = q;
+  gl_Position = uProj * vec4(q, 1.0);
+}`;
+const FS = `#version 300 es
+precision highp float;
+in vec3 vPos;
+uniform vec3 uColor; uniform float uAlpha;
+out vec4 o;
+void main() {
+  vec3 n = normalize(cross(dFdx(vPos), dFdy(vPos)));
+  vec3 toCam = normalize(-vPos);
+  if (dot(n, toCam) < 0.0) n = -n;
+  vec3 L = normalize(vec3(0.35, -0.55, -1.0));
+  float d = max(dot(n, L), 0.0);
+  float rim = pow(1.0 - max(dot(n, toCam), 0.0), 3.0);
+  vec3 c = uColor * (0.22 + 0.78 * d) + 0.25 * rim * vec3(0.7, 0.85, 1.0);
+  o = vec4(c * uAlpha, uAlpha);
+}`;
+
+const renderer = {
+  init(canvas) {
+    const gl = canvas.getContext('webgl2', {premultipliedAlpha: true, alpha: true, antialias: true, preserveDrawingBuffer: true});
+    if (!gl) throw new Error('WebGL2 is not available in this browser.');
+    this.gl = gl;
+    const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+    const pr = gl.createProgram();
+    gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS));
+    gl.bindAttribLocation(pr, 0, 'aBase'); gl.linkProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+    this.pr = pr;
+    this.u = {};
+    for (const n of ['uBasis', 'uCoef', 'uNumExpr', 'uV', 'uR', 'uT', 'uProj', 'uColor', 'uAlpha']) this.u[n] = gl.getUniformLocation(pr, n);
+    const {V, NE} = H;
+    // basis texture
+    const texels = NE * V, rows = Math.ceil(texels / 4096);
+    const data = new Int8Array(4096 * rows * 4);
+    const q = H.exprQ;
+    for (let i = 0; i < texels; i++) { data[i * 4] = q[i * 3]; data[i * 4 + 1] = q[i * 3 + 1]; data[i * 4 + 2] = q[i * 3 + 2]; }
+    this.basisTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.basisTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8_SNORM, 4096, rows, 0, gl.RGBA, gl.BYTE, data);
+    for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+    this.coefTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.coefTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, NE, 1, 0, gl.RED, gl.FLOAT, new Float32Array(NE));
+    for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+    this.coef = new Float32Array(NE);
+    // geometry
+    this.vao = gl.createVertexArray(); gl.bindVertexArray(this.vao);
+    this.baseBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.baseBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, H.T, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    this.ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, H.tris, gl.STATIC_DRAW);
+    this.nIdx = H.tris.length;
+    this.base = new Float32Array(H.T);
+  },
+  setIdentity(alpha) {
+    const {V, NI, idQ, si, T} = H, b = this.base, n = V * 3;
+    b.set(T);
+    for (let k = 0; k < NI; k++) {
+      const c = alpha[k] * si[k];
+      if (c === 0) continue;
+      const o = k * n;
+      for (let i = 0; i < n; i++) b[i] += c * idQ[o + i];
+    }
+    const gl = this.gl; gl.bindBuffer(gl.ARRAY_BUFFER, this.baseBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, b);
+  },
+  setExpression(beta) {
+    for (let k = 0; k < H.NE; k++) this.coef[k] = beta ? beta[k] * H.se[k] * 127 : 0;
+    const gl = this.gl; gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.coefTex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, H.NE, 1, gl.RED, gl.FLOAT, this.coef);
+  },
+  resize() {
+    const c = this.gl.canvas, dpr = Math.min(devicePixelRatio || 1, 2);
+    const w = Math.round(c.clientWidth * dpr), h = Math.round(c.clientHeight * dpr);
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    return dpr;
+  },
+  clear() {
+    const gl = this.gl; gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  },
+  // view: {x, y, w, h} in canvas pixels (top-left origin); cam: {f, cx, cy, W, H}
+  draw(view, cam, R, t, mirror, color, alpha) {
+    const gl = this.gl, c = gl.canvas;
+    gl.viewport(view.x, c.height - view.y - view.h, view.w, view.h);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(this.pr); gl.bindVertexArray(this.vao);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.basisTex);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.coefTex);
+    gl.uniform1i(this.u.uBasis, 0); gl.uniform1i(this.u.uCoef, 1);
+    gl.uniform1i(this.u.uNumExpr, H.NE); gl.uniform1i(this.u.uV, H.V);
+    // OpenCV-style R (row-major) -> GLSL column-major mat3
+    gl.uniformMatrix3fv(this.u.uR, false, [R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]]);
+    gl.uniform3fv(this.u.uT, t);
+    const n = 0.05, fa = 50, sx = mirror ? -1 : 1;
+    const a = (fa + n) / (fa - n), b = (-2 * fa * n) / (fa - n);
+    // column-major projection from pinhole intrinsics (y down -> clip y up)
+    const P = [
+      sx * 2 * cam.f / cam.W, 0, 0, 0,
+      0, -2 * cam.f / cam.H, 0, 0,
+      sx * (2 * cam.cx / cam.W - 1), -(2 * cam.cy / cam.H - 1), a, 1,
+      0, 0, b, 0];
+    gl.uniformMatrix4fv(this.u.uProj, false, P);
+    gl.uniform3fv(this.u.uColor, color); gl.uniform1f(this.u.uAlpha, alpha);
+    if (alpha < 1) {
+      // depth-only pre-pass so a see-through mesh shows just its front surface
+      gl.colorMask(false, false, false, false);
+      gl.drawElements(gl.TRIANGLES, this.nIdx, gl.UNSIGNED_SHORT, 0);
+      gl.colorMask(true, true, true, true);
+      gl.depthFunc(gl.LEQUAL);
+    }
+    gl.drawElements(gl.TRIANGLES, this.nIdx, gl.UNSIGNED_SHORT, 0);
+  },
+};
+
+// --------------------------------------------------------------------------
+// UI + main loop
+// --------------------------------------------------------------------------
+const video = $('video'), lmCanvas = $('lmCanvas'), lmCtx = lmCanvas.getContext('2d');
+const stage = $('stage');
+const state = {running: false, src: null, w: 0, h: 0, lastT: 0, fps: 0, stream: null};
+const stats = {frames: 0, tracked: 0, rms: [], poses: [], lmMs: [], fitMs: []};
+window.__gnm = {stats, fit, tracker};
+const smoothExpr = new OneEuro(1.5, 0.8), smoothRot = new OneEuro(1.0, 0.3), smoothPos = new OneEuro(1.0, 0.3);
+let lastPred = null;
+
+function applyToggles() {
+  stage.classList.toggle('nopanel', !$('tPanel').checked);
+  const m = $('tMirror').checked;
+  video.classList.toggle('mirror', m); lmCanvas.classList.toggle('mirror', m);
+}
+for (const id of ['tPanel', 'tMirror']) $(id).addEventListener('change', applyToggles);
+$('btnCalib').onclick = () => fit.recalibrate();
+$('btnShot').onclick = saveImage;
+
+async function startSource(kind, deviceId) {
+  stopSource();
+  try {
+    if (kind === 'cam') {
+      const constraints = {video: {width: {ideal: 1280}, height: {ideal: 720}, ...(deviceId ? {deviceId: {exact: deviceId}} : {})}, audio: false};
+      state.stream = await navigator.mediaDevices.getUserMedia(constraints);
+      video.srcObject = state.stream; video.loop = false;
+      await listCameras();
+    } else {
+      video.srcObject = null; video.src = kind; video.loop = true;
+    }
+    await video.play();
+  } catch (e) {
+    showError(kind === 'cam'
+      ? `Could not open the webcam: ${e.message}\nAllow camera access for this page (the camera icon in the address bar) and try again.`
+      : `Could not play the video: ${e.message}`);
+    return;
+  }
+  await new Promise((r) => (video.videoWidth ? r() : video.addEventListener('loadedmetadata', r, {once: true})));
+  state.w = video.videoWidth; state.h = video.videoHeight;
+  stage.style.setProperty('--ar', `${state.w}/${state.h}`); stage.style.setProperty('--arn', String(state.w / state.h));
+  lmCanvas.width = state.w; lmCanvas.height = state.h;
+  fit.setCamera(state.w, state.h); fit.reset(); tracker.roi = null;
+  smoothExpr.reset(); smoothRot.reset(); smoothPos.reset();
+  $('btnCalib').disabled = false; $('btnShot').disabled = false;
+  if (!state.running) { state.running = true; loop(); }
+}
+function stopSource() {
+  if (state.stream) { state.stream.getTracks().forEach((t) => t.stop()); state.stream = null; }
+}
+async function listCameras() {
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  const sel = $('camSelect');
+  const cur = state.stream?.getVideoTracks()[0]?.getSettings().deviceId;
+  sel.innerHTML = '';
+  devs.forEach((d, i) => { const o = document.createElement('option'); o.value = d.deviceId; o.textContent = d.label || `Camera ${i + 1}`; if (d.deviceId === cur) o.selected = true; sel.appendChild(o); });
+  sel.hidden = devs.length < 2;
+}
+$('camSelect').onchange = (e) => startSource('cam', e.target.value);
+$('btnCam').onclick = () => startSource('cam');
+$('btnSample').onclick = () => startSource('sample.mp4');
+
+function showError(msg) {
+  $('overlay').classList.remove('hidden');
+  $('loadTitle').textContent = 'Something went wrong';
+  $('err').textContent = msg;
+  document.querySelector('.progress').style.display = 'none';
+}
+
+async function loop() {
+  while (state.running) {
+    if (video.readyState < 2 || video.paused) { await new Promise((r) => requestAnimationFrame(r)); continue; }
+    const t0 = performance.now();
+    const dt = state.lastT ? (t0 - state.lastT) / 1000 : 1 / 30;
+    state.lastT = t0;
+    state.fps = state.fps ? 0.9 * state.fps + 0.1 / Math.max(dt, 1e-3) : 1 / Math.max(dt, 1e-3);
+    let pred = null, lmMs = 0, fitMs = 0, ok = false;
+    try {
+      pred = await tracker.step(video, state.w, state.h);
+      lmMs = performance.now() - t0;
+      if (pred) {
+        const t1 = performance.now();
+        ok = fit.step(pred.pts, $('tExpr').checked);
+        fitMs = performance.now() - t1;
+        if (!ok) tracker.roi = null;
+      } else fit.reset();
+    } catch (e) { console.error(e); showError(String(e.stack || e)); state.running = false; break; }
+    stats.frames++;
+    if (ok) {
+      stats.tracked++;
+      const rms = fit.rms(pred.pts);
+      stats.rms.push(rms);
+      const e = eulerDeg(fit.R);
+      stats.poses.push([e.yaw, e.pitch, e.roll]);
+      stats.lmMs.push(lmMs); stats.fitMs.push(fitMs);
+    } else { smoothExpr.reset(); smoothRot.reset(); smoothPos.reset(); }
+    lastPred = ok ? pred : null;
+    draw(dt, ok, lmMs, fitMs);
+    // let the browser breathe / paint
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+function draw(dt, ok, lmMs, fitMs) {
+  const mirror = $('tMirror').checked;
+  lmCtx.clearRect(0, 0, state.w, state.h);
+  const dpr = renderer.resize();
+  renderer.clear();
+  const sr = stage.getBoundingClientRect(), vr = $('videoPane').getBoundingClientRect(), pr = $('panelPane').getBoundingClientRect();
+  const toView = (r) => ({x: Math.round((r.left - sr.left) * dpr), y: Math.round((r.top - sr.top) * dpr), w: Math.round(r.width * dpr), h: Math.round(r.height * dpr)});
+  const hud = [];
+  let R = null, t = null;
+  if (ok) {
+    const e = smoothExpr.filter(fit.beta, dt);
+    const rv = smoothRot.filter(rotToVec(fit.R), dt), tv = smoothPos.filter(fit.t, dt);
+    R = rodrigues(Array.from(rv)); t = Array.from(tv);
+    renderer.setExpression($('tExpr').checked ? e : null);
+    const eu = eulerDeg(R);
+    $('iPose').textContent = `yaw ${eu.yaw.toFixed(0)}°  pitch ${eu.pitch.toFixed(0)}°  roll ${eu.roll.toFixed(0)}°`;
+    hud.push(`yaw ${fmt(eu.yaw)}  pitch ${fmt(eu.pitch)}  roll ${fmt(eu.roll)}`);
+    if ($('tExpr').checked && fit.calib < CALIB_FRAMES) hud.push(`learning your face ${fit.calib}/${CALIB_FRAMES} – look at the camera`);
+    if ($('tLandmarks').checked) drawLandmarks(lastPred.pts, R, t);
+  } else {
+    hud.push(video.src.endsWith('sample.mp4') || state.stream ? 'looking for a face…' : '');
+    renderer.setExpression(null);
+    $('iPose').textContent = '–';
+  }
+  const cam = {f: fit.K.f, cx: fit.K.cx, cy: fit.K.cy, W: state.w, H: state.h};
+  if (ok && $('tMesh').checked) renderer.draw(toView(vr), cam, R, t, mirror, [1.0, 0.78, 0.36], 0.72);
+  if ($('tPanel').checked) {
+    const Rp = R || [1, 0, 0, 0, -1, 0, 0, 0, -1];
+    const dist = 2.3 * H.meta.units_extent;
+    const Rc = mat3vec(Rp, H.cm);
+    const tp = [-Rc[0], -Rc[1], dist - Rc[2]];
+    const pcam = {f: 1.4 * state.h, cx: state.w / 2, cy: state.h / 2, W: state.w, H: state.h};
+    renderer.draw(toView(pr), pcam, Rp, tp, mirror, [0.80, 0.86, 0.95], 1.0);
+  }
+  $('hud').textContent = hud.join('\n');
+  $('iFps').textContent = `${state.fps.toFixed(1)} fps`;
+  $('iLm').textContent = `${lmMs.toFixed(0)} ms`;
+  $('iFit').textContent = `${fitMs.toFixed(0)} ms`;
+}
+const fmt = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
+
+function drawLandmarks(pts, R, t) {
+  const g = lmCtx, conn = H.conn;
+  g.lineWidth = Math.max(1, state.w / 900);
+  g.strokeStyle = 'rgba(110,230,140,0.55)';
+  g.beginPath();
+  for (const [a, b] of conn) { g.moveTo(pts[2 * a], pts[2 * a + 1]); g.lineTo(pts[2 * b], pts[2 * b + 1]); }
+  g.stroke();
+  g.fillStyle = 'rgba(255,200,90,0.9)';
+  const r = Math.max(1, state.w / 700);
+  for (let i = 0; i < 729; i++) g.fillRect(pts[2 * i] - r / 2, pts[2 * i + 1] - r / 2, r, r);
+  // head axes
+  const {f, cx, cy} = fit.K, L = 0.6 * H.lmWidth, c = H.cm;
+  const proj = (v) => { const p = mat3vec(R, v); const z = p[2] + t[2]; return [f * (p[0] + t[0]) / z + cx, f * (p[1] + t[1]) / z + cy]; };
+  const o = proj(c);
+  [[[L, 0, 0], '#ff4d4d'], [[0, L, 0], '#4dff6a'], [[0, 0, L], '#4da6ff']].forEach(([d, col]) => {
+    const e = proj([c[0] + d[0], c[1] + d[1], c[2] + d[2]]);
+    g.strokeStyle = col; g.lineWidth = Math.max(2, state.w / 400);
+    g.beginPath(); g.moveTo(o[0], o[1]); g.lineTo(e[0], e[1]); g.stroke();
+  });
+}
+
+function saveImage() {
+  const out = document.createElement('canvas');
+  const gl = $('glCanvas');
+  out.width = gl.width; out.height = gl.height;
+  const g = out.getContext('2d');
+  const sr = stage.getBoundingClientRect(), vr = $('videoPane').getBoundingClientRect();
+  const dpr = gl.width / sr.width;
+  const vx = (vr.left - sr.left) * dpr, vy = (vr.top - sr.top) * dpr, vw = vr.width * dpr, vh = vr.height * dpr;
+  g.fillStyle = '#0b0d10'; g.fillRect(0, 0, out.width, out.height);
+  g.save();
+  if ($('tMirror').checked) { g.translate(vx + vw, vy); g.scale(-1, 1); g.drawImage(video, 0, 0, vw, vh); g.drawImage(lmCanvas, 0, 0, vw, vh); }
+  else { g.drawImage(video, vx, vy, vw, vh); g.drawImage(lmCanvas, vx, vy, vw, vh); }
+  g.restore();
+  g.drawImage(gl, 0, 0);
+  const a = document.createElement('a');
+  a.download = `gnm-face-${Date.now()}.png`; a.href = out.toDataURL('image/png'); a.click();
+}
+
+// --------------------------------------------------------------------------
+async function main() {
+  try {
+    if (!window.isSecureContext) throw new Error('This page must be opened over https (or localhost) to use the webcam.');
+    const bufs = {};
+    await Promise.all(Object.keys(files).map(async (k) => { bufs[k] = await fetchBuf(k); }));
+    setupHead(bufs);
+    fit.init();
+    renderer.init($('glCanvas'));
+    await initModel(bufs.tflite);
+    $('iBackend').textContent = backendName;
+    $('overlay').classList.add('hidden');
+    $('btnCam').disabled = false; $('btnSample').disabled = false;
+    applyToggles();
+    // idle 3D head before a source is started
+    stage.style.setProperty('--ar', '16/9'); stage.style.setProperty('--arn', String(16 / 9));
+    state.w = 1280; state.h = 720; fit.setCamera(1280, 720);
+    renderer.resize(); renderer.clear(); draw(0.03, false, 0, 0);
+    const auto = params.get('video');
+    if (auto) startSource(auto);
+  } catch (e) {
+    console.error(e);
+    showError(String(e.message || e));
+  }
+}
+addEventListener('resize', () => { if (!state.running && renderer.gl) draw(0.03, false, 0, 0); });
+main();
