@@ -8,7 +8,10 @@ Live webcam face tracking in the browser with Google's
 - 729 face landmarks per frame from GNM's `edge_xxs` landmark model (LiteRT.js,
   on the GPU with WebGPU when available, otherwise multi-threaded CPU)
 - 3D head pose and live eye/mouth expressions, fitted to the GNM Head model
-- The fitted GNM head drawn in 3D next to the video, or on top of your face
+- The fitted GNM head drawn in 3D next to the video, or on top of your face.
+  Drag to rotate, scroll/pinch to zoom, right-drag or Shift-drag to pan,
+  double-click to reset; keys: arrows, Shift+arrows, + / −, F front, S side,
+  T turntable, 0 or R reset (click the 3D view first)
 - Everything runs locally in your browser; no video is uploaded
 - **Manipulate the face** panel (like GNM's parametric explorer): sliders for
   head shape, 22 named expressions (blinks, brows, jaw, smile, pucker, tongue,

@@ -1297,6 +1297,94 @@ function initSTL() {
   $('stlGo').onclick = () => { $('stlStatus').textContent = 'Building one solid…'; setTimeout(exportSTL, 20); };
 }
 
+
+// --------------------------------------------------------------------------
+// 3D head view controls: mouse / touch / keys (view only, not sent anywhere)
+// --------------------------------------------------------------------------
+const orbit = {
+  yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0,       // targets
+  cur: {yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0}, // eased values that are drawn
+  turntable: false, last: 0,
+  reset() { Object.assign(this, {yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0}); this.kick(); },
+  clamp() { this.pitch = Math.max(-85, Math.min(85, this.pitch)); this.zoom = Math.max(0.35, Math.min(5, this.zoom)); },
+  zoomBy(f) { this.zoom *= f; this.clamp(); this.kick(); },
+  tick() {   // ease towards the targets; keeps animating while needed
+    const now = performance.now(), dt = this.last ? Math.min(0.1, (now - this.last) / 1000) : 0.016;
+    this.last = now;
+    if (this.turntable) this.yaw += 25 * dt;
+    const k = 1 - Math.exp(-dt * 18);
+    let moving = this.turntable;
+    for (const key of ['yaw', 'pitch', 'zoom', 'panX', 'panY']) {
+      const diff = this[key] - this.cur[key];
+      this.cur[key] += diff * k;
+      if (Math.abs(diff) > (key === 'zoom' ? 1e-4 : key.startsWith('pan') ? 1e-5 : 0.01)) moving = true;
+    }
+    this.moving = moving;
+    return this.cur;
+  },
+  kick() {   // redraw while the camera is idle (no video running)
+    if (state.running || this.raf) return;
+    const step = () => { this.raf = 0; if (state.running || !renderer.gl || !fit.K) return; draw(0.03, false, 0, 0); if (this.moving) this.raf = requestAnimationFrame(step); };
+    this.raf = requestAnimationFrame(step);
+  },
+  init() {
+    const el = $('panelPane');
+    el.tabIndex = 0;
+    el.title = 'Drag: rotate · right-drag / Shift-drag: pan · scroll: zoom · double-click: reset\nKeys: arrows rotate, Shift+arrows pan, + / − zoom, 0 or R reset, T turntable';
+    const pts = new Map();
+    let mode = null, lastX = 0, lastY = 0, pinch0 = 0, zoom0 = 1;
+    const unitsPerPx = () => (2.05 * H.meta.units_extent) / this.zoom / (1.4 * el.clientHeight);
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+    el.addEventListener('pointerdown', (e) => {
+      el.focus({preventScroll: true});
+      el.setPointerCapture(e.pointerId);
+      pts.set(e.pointerId, [e.clientX, e.clientY]);
+      if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch0 = Math.hypot(a[0] - b[0], a[1] - b[1]); zoom0 = this.zoom; mode = 'pinch'; }
+      else { mode = e.button === 2 || e.button === 1 || e.shiftKey ? 'pan' : 'rotate'; lastX = e.clientX; lastY = e.clientY; }
+      el.classList.add('dragging');
+      this.turntable = false;
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!pts.has(e.pointerId)) return;
+      pts.set(e.pointerId, [e.clientX, e.clientY]);
+      if (mode === 'pinch' && pts.size === 2) {
+        const [a, b] = [...pts.values()];
+        this.zoom = zoom0 * Math.hypot(a[0] - b[0], a[1] - b[1]) / Math.max(pinch0, 1); this.clamp();
+      } else if (mode === 'rotate') {
+        this.yaw += (e.clientX - lastX) * 0.45; this.pitch += (e.clientY - lastY) * 0.45; this.clamp();
+      } else if (mode === 'pan') {
+        const u = unitsPerPx(); this.panX += (e.clientX - lastX) * u; this.panY += (e.clientY - lastY) * u;
+      }
+      lastX = e.clientX; lastY = e.clientY;
+      this.kick();
+    });
+    const up = (e) => { pts.delete(e.pointerId); if (pts.size === 0) { mode = null; el.classList.remove('dragging'); } else if (pts.size === 1) { const [p] = [...pts.values()]; lastX = p[0]; lastY = p[1]; mode = 'rotate'; } };
+    el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+    el.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;   // lines -> px
+      this.zoomBy(Math.exp(-delta * (e.ctrlKey ? 0.01 : 0.0015)));   // ctrl = trackpad pinch
+    }, {passive: false});
+    el.addEventListener('dblclick', () => this.reset());
+    el.addEventListener('keydown', (e) => {
+      const step = e.altKey ? 2 : 10, u = (2.05 * H.meta.units_extent) / this.zoom * 0.04;
+      const k = e.key;
+      if (k === 'ArrowLeft') { if (e.shiftKey) this.panX -= u; else this.yaw -= step; }
+      else if (k === 'ArrowRight') { if (e.shiftKey) this.panX += u; else this.yaw += step; }
+      else if (k === 'ArrowUp') { if (e.shiftKey) this.panY -= u; else this.pitch -= step; }
+      else if (k === 'ArrowDown') { if (e.shiftKey) this.panY += u; else this.pitch += step; }
+      else if (k === '+' || k === '=') this.zoom *= 1.15;
+      else if (k === '-' || k === '_') this.zoom /= 1.15;
+      else if (k === '0' || k === 'r' || k === 'R') { this.reset(); e.preventDefault(); return; }
+      else if (k === 't' || k === 'T') this.turntable = !this.turntable;
+      else if (k === 'f' || k === 'F') { this.yaw = 0; this.pitch = 0; }     // front
+      else if (k === 's' || k === 'S') { this.yaw = 90; this.pitch = 0; }    // side
+      else return;
+      e.preventDefault(); this.clamp(); this.kick();
+    });
+  },
+};
+
 // --------------------------------------------------------------------------
 // UI + main loop
 // --------------------------------------------------------------------------
@@ -1483,11 +1571,16 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   const cam = {f: fit.K.f, cx: fit.K.cx, cy: fit.K.cy, W: state.w, H: state.h};
   if (live && t && $('tMesh').checked) renderer.draw(toView(vr), cam, Rg, t, mirror, [0.62, 0.82, 1.0], 0.62);
   if ($('tPanel').checked) {
-    const dist = 2.05 * H.meta.units_extent;
-    const Rc = mat3vec(Rg, H.cm);
-    const tp = [-Rc[0], -Rc[1], dist - Rc[2]];
+    // orbit view: user rotation (camera space) on top of the face's pose
+    const v = orbit.tick();
+    const d2r = Math.PI / 180, sx = mirror ? -1 : 1;
+    const Rview = matmul3(rodrigues([v.pitch * d2r, 0, 0]), rodrigues([0, -sx * v.yaw * d2r, 0]));
+    const Rp = matmul3(Rview, Rg);
+    const dist = (2.05 * H.meta.units_extent) / v.zoom;
+    const Rc = mat3vec(Rp, H.cm);
+    const tp = [sx * v.panX - Rc[0], v.panY - Rc[1], dist - Rc[2]];
     const pcam = {f: 1.4 * state.h, cx: state.w / 2, cy: state.h / 2, W: state.w, H: state.h};
-    renderer.draw(toView(pr), pcam, Rg, tp, mirror, [0.60, 0.79, 0.97], 1.0);
+    renderer.draw(toView(pr), pcam, Rp, tp, mirror, [0.60, 0.79, 0.97], 1.0);
   }
   $('hud').textContent = hud.join('\n');
   $('iFps').textContent = `${state.fps.toFixed(1)} fps`;
@@ -1551,6 +1644,7 @@ async function main() {
     applyToggles();
     buildPanel();
     initSTL();
+    orbit.init();
     // idle 3D head before a source is started
     stage.style.setProperty('--ar', '16/9'); stage.style.setProperty('--arn', String(16 / 9));
     state.w = 1280; state.h = 720; fit.setCamera(1280, 720);
