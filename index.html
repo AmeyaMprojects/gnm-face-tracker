@@ -160,6 +160,7 @@
   <label class="tog"><input type="checkbox" id="tMirror" checked> Mirror</label>
   <label class="tog"><input type="checkbox" id="tExpr" checked> Expressions</label>
   <label class="tog" title="Bend the neck with your head turns, nods and tilts instead of rotating the whole bust"><input type="checkbox" id="tNeck" checked> Neck follows</label>
+  <label class="tog" title="Turn the bust with your shoulders (needs Neck follows, and both shoulders in view)"><input type="checkbox" id="tBody" checked> Shoulders</label>
   <label class="tog"><input type="checkbox" id="tSide" checked> Controls</label>
   <span class="sep"></span>
   <button id="btnCalib" disabled title="Look straight at the camera with a neutral face">Recalibrate</button>
@@ -229,6 +230,7 @@
       <span>Fit: <b id="iFit">–</b></span>
       <span>Runs on: <b id="iBackend">–</b></span>
       <span>Head: <b id="iPose">–</b></span>
+      <span>Shoulders: <b id="iBody">–</b></span>
     </div>
     </div>
     <div class="pane" id="panelPane">
@@ -288,6 +290,6 @@
     GNM is © Google, Apache 2.0.</p>
   </details>
 </main>
-<script type="module" src="app.js?v=1.9.1-neck2"></script>
+<script type="module" src="app.js?v=1.9.1-body1"></script>
 </body>
 </html>

@@ -34,7 +34,7 @@ Click **Start webcam** and allow camera access, or **Try sample video**.
 For the first couple of seconds, look straight at the camera with a neutral
 face while it learns your head shape (or press **Recalibrate face**).
 
-The first visit downloads about 60 MB of models; your browser caches them.
+The first visit downloads about 80 MB of models; your browser caches them.
 
 ## Changes in this copy
 
@@ -43,8 +43,12 @@ Modified from [Pdaa/gnm-face-tracker](https://github.com/Pdaa/gnm-face-tracker).
 - **Neck follows** (on by default): head turns, nods and tilts bend the neck
   while the bust stays still. The original rotated the whole bust.
   Turns beyond 75 degrees also move the body. Untick it for the original behaviour.
-- The body is assumed to face the camera, so turning your whole body also shows
-  as a neck turn.
+- **Shoulders** (on by default): MediaPipe Pose finds both shoulders about 5 times
+  a second in a worker (`body-worker.js`). They turn and lean the bust, and the
+  neck bends by the difference between head and shoulders. If the shoulders are
+  out of view, the bust eases back to facing the camera.
+- Shoulder turn is a depth guess from one camera, so expect errors of 5 to 15
+  degrees. Lean is more reliable. Leaning forwards isn't detected.
 - STL export is unchanged: it ignores the tracked head turn.
 
 Run locally: `python3 -m http.server 8123`, then open http://localhost:8123.

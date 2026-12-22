@@ -6,6 +6,7 @@
 //   4. WebGL2 renders the GNM Head mesh; blendshapes are applied on the GPU.
 import {loadLiteRt, loadAndCompile, Tensor} from './lib/litert.js';
 import {FRONT, mat3vec, matmul3, rodrigues, rotToQuat, quatToVec, splitHeadPose, bendOffset} from './pose.js';
+import {body} from './body.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
@@ -814,7 +815,7 @@ const manip = {
   mode: {identity: 'learned', expression: 'track', pose: 'track'},
   gain: 1,                                          // exaggerate the tracked expression
   follow: null,                                     // {head} bend from the tracked head turn (axis-angle)
-  frozen: null,                                     // {e, R, t} snapshot of the tracked face
+  frozen: null,                                     // {e, R, t, torso} snapshot of the tracked face
   get(id) { return this.values[id] || 0; },
   // Expression added by the sliders: GNM coefficients (for the head) and
   // blendshape offsets (for sending)
@@ -969,7 +970,7 @@ function buildPanel() {
   $('pGain').oninput = (e) => { manip.gain = Number(e.target.value); e.target.nextElementSibling.textContent = `×${manip.gain.toFixed(2)}`; redrawIfIdle(); };
   $('pGain').ondblclick = (e) => { e.target.value = 1; e.target.oninput(e); };
   $('pFreeze').onchange = (e) => {
-    manip.frozen = e.target.checked && view.R ? {e: Float64Array.from(view.e), R: view.R.slice(), t: view.t.slice()} : null;
+    manip.frozen = e.target.checked && view.R ? {e: Float64Array.from(view.e), R: view.R.slice(), t: view.t.slice(), torso: view.torso} : null;
     if (e.target.checked && !manip.frozen) e.target.checked = false;
   };
   $('pResetAll').onclick = () => {
@@ -1370,7 +1371,7 @@ let pendingSend = null;
 const stage = $('stage');
 const state = {running: false, src: null, w: 0, h: 0, lastT: 0, fps: 0, stream: null};
 const stats = {frames: 0, tracked: 0, rms: [], poses: [], shown: [], exprShown: [], lmMs: [], fitMs: []};
-window.__gnm = {stats, fit, tracker, get sender() { return sender; }};
+window.__gnm = {stats, fit, tracker, body, get sender() { return sender; }};
 const smoothExpr = new OneEuro(2.0, 0.25), smoothRot = new RotSmoother(1.2, 0.6), smoothPos = new OneEuro(1.2, 4.0);
 let lastPred = null;
 
@@ -1382,6 +1383,8 @@ function applyToggles() {
   frameCanvas.classList.toggle('mirror', m); lmCanvas.classList.toggle('mirror', m);
 }
 for (const id of ['tPanel', 'tMirror', 'tSide', 'tNeck']) $(id).addEventListener('change', applyToggles);
+const bodyOn = () => $('tNeck').checked && $('tBody').checked;
+for (const id of ['tNeck', 'tBody']) $(id).addEventListener('change', () => { body.reset(); if (bodyOn() && state.running) body.start(); });
 $('btnCalib').onclick = () => fit.recalibrate();
 $('btnShot').onclick = saveImage;
 
@@ -1411,7 +1414,8 @@ async function startSource(kind, deviceId) {
   capCanvas = new OffscreenCanvas(state.w, state.h); capCtx = capCanvas.getContext('2d', {willReadFrequently: false});
   view.time = 0;
   fit.setCamera(state.w, state.h); fit.reset(); tracker.roi = null;
-  smoothExpr.reset(); smoothRot.reset(); smoothPos.reset();
+  smoothExpr.reset(); smoothRot.reset(); smoothPos.reset(); body.reset();
+  if (bodyOn()) body.start();
   $('btnCalib').disabled = false; $('btnShot').disabled = false;
   if (!state.running) { state.running = true; loop(); }
 }
@@ -1463,6 +1467,10 @@ async function loop() {
         if (!ok) tracker.roi = null;
       }
     } catch (e) { console.error(e); showError(String(e.stack || e)); state.running = false; break; }
+    if (ok && bodyOn()) {
+      const [x0, y0, x1, y1] = bbox(pred.pts);
+      body.send(capCanvas, [x0 / state.w, y0 / state.h, x1 / state.w, y1 / state.h]);
+    }
     stats.frames++;
     const holding = !ok && view.R && performance.now() - view.time < HOLD_MS;
     if (ok) {
@@ -1514,8 +1522,12 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   let Rg = manip.mode.pose === 'override' || !R ? FRONT : R, tg = t;
   manip.follow = null;
   if ($('tNeck').checked && Rg !== FRONT) {
-    // Bend the neck by the tracked turn and keep the bust facing the camera
-    const s = splitHeadPose(Rg);
+    // Turn the bust with the shoulders and bend the neck by the difference
+    let torso = null;
+    if (manip.frozen) torso = manip.frozen.torso;
+    else if (bodyOn()) torso = body.rotation(dt);
+    view.torso = torso;
+    const s = splitHeadPose(Rg, torso);
     manip.follow = s; Rg = s.body;
     const o = mat3vec(Rg, bendOffset(s.head, manip.jointPos()[1]));
     tg = [t[0] - o[0], t[1] - o[1], t[2] - o[2]];   // so the mesh still sits on the face
@@ -1559,10 +1571,18 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
     const Rp = matmul3(Rview, Rg);
     const dist = (2.05 * H.meta.units_extent) / v.zoom;
     const Rc = mat3vec(Rp, H.cm);
+    if (manip.follow) {   // turn the bust about the neck, not the face
+      const p = manip.jointPos()[1], d = [p[0] - H.cm[0], p[1] - H.cm[1], p[2] - H.cm[2]];
+      const a = mat3vec(Rp, d), b = mat3vec(matmul3(Rview, FRONT), d);
+      for (let c = 0; c < 3; c++) Rc[c] += a[c] - b[c];
+    }
     const tp = [sx * v.panX - Rc[0], v.panY - Rc[1], dist - Rc[2]];
     const pcam = {f: 1.4 * state.h, cx: state.w / 2, cy: state.h / 2, W: state.w, H: state.h};
     renderer.draw(toView(pr), pcam, Rp, tp, mirror, [0.60, 0.79, 0.97], 1.0);
   }
+  const tb = body.smoother;
+  $('iBody').textContent = !bodyOn() ? 'off' : body.error ? 'not available' : !body.worker ? '–' : !body.ready ? 'loading…'
+    : body.seen ? `turn ${tb.turn.toFixed(0)}°  lean ${tb.lean.toFixed(0)}°` : 'not in view';
   $('hud').textContent = hud.join('\n');
   $('iFps').textContent = `${state.fps.toFixed(1)} fps`;
   $('iLm').textContent = `${lmMs.toFixed(0)} ms`;

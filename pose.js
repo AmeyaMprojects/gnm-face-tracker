@@ -40,16 +40,19 @@ export function quatToVec([w, x, y, z]) {   // stable axis-angle
 
 // Split a tracked rotation R (model -> camera) so that
 //   R = body * rodrigues(head)
-// with the body facing the camera and the head joint doing the bend. GNM's
-// "neck" joint is the root: it carries the whole bust, so it must stay still.
-// The head joint's skin weights fade out down the neck, which bends it.
-// Only the part of a turn beyond maxDeg moves the body.
-export function splitHeadPose(R, maxDeg = MAX_NECK_DEG) {
-  let q = rotToQuat(matmul3(FRONT, R));   // FRONT is its own inverse
+// where the body follows the torso (a rotation from torsoRotation; facing the
+// camera if not given) and the head joint does the bend. GNM's "neck" joint is
+// the root: it carries the whole bust, so it must stay still. The head joint's
+// skin weights fade out down the neck, which bends it. Only the part of a bend
+// beyond maxDeg moves the body.
+export function splitHeadPose(R, torso = null, maxDeg = MAX_NECK_DEG) {
+  const B = torso ? matmul3(FRONT, torso) : FRONT;
+  const Bt = [B[0], B[3], B[6], B[1], B[4], B[7], B[2], B[5], B[8]];
+  let q = rotToQuat(matmul3(Bt, R));
   if (q[0] < 0) q = q.map((v) => -v);     // the short way round
   const w = quatToVec(q), deg = (Math.hypot(...w) * 180) / Math.PI;
   const k = deg > maxDeg ? maxDeg / deg : 1;
-  return {body: matmul3(FRONT, rodrigues(w.map((v) => v * (1 - k)))), head: w.map((v) => v * k)};
+  return {body: matmul3(B, rodrigues(w.map((v) => v * (1 - k)))), head: w.map((v) => v * k)};
 }
 
 // How far the bend moves the head: a point fixed to the head goes from p to
@@ -57,4 +60,46 @@ export function splitHeadPose(R, maxDeg = MAX_NECK_DEG) {
 export function bendOffset(head, P1) {
   const a = mat3vec(rodrigues(head), P1);
   return [P1[0] - a[0], P1[1] - a[1], P1[2] - a[2]];
+}
+
+// --------------------------------------------------------------------------
+// Torso direction from the two shoulders
+// --------------------------------------------------------------------------
+const MAX_TORSO_TURN = 70, MAX_TORSO_LEAN = 45, MIN_VISIBILITY = 0.6;
+const clamp = (v, m) => Math.max(-m, Math.min(m, v));
+
+// Turn and lean in degrees, or null if the shoulders can't be trusted. The line
+// from the right to the left shoulder is the body's sideways axis: its depth
+// difference is the turn, its height difference the lean. (The two points can't
+// show leaning forwards.) Camera axes: x right, y down, z away.
+export function torsoAngles(s, faceBox) {
+  if (!s) return null;
+  for (const p of [s.left, s.right]) {
+    if (!(p.visibility >= MIN_VISIBILITY) || p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1) return null;
+  }
+  if (faceBox) {   // the nose must be on the tracked face: not someone else's body
+    const [x0, y0, x1, y1] = faceBox;
+    if (s.nose.x < x0 || s.nose.x > x1 || s.nose.y < y0 || s.nose.y > y1) return null;
+  }
+  const dx = s.worldLeft.x - s.worldRight.x, dy = s.worldLeft.y - s.worldRight.y, dz = s.worldLeft.z - s.worldRight.z;
+  if (dx <= 0) return null;   // seen from behind
+  const deg = 180 / Math.PI;
+  return {turn: clamp(Math.atan2(dz, dx) * deg, MAX_TORSO_TURN), lean: clamp(Math.atan2(-dy, Math.hypot(dx, dz)) * deg, MAX_TORSO_LEAN)};
+}
+export function torsoRotation({turn, lean}) {
+  const r = Math.PI / 180;
+  return matmul3(rodrigues([0, turn * r, 0]), rodrigues([0, 0, lean * r]));
+}
+
+// Glides to the latest measurement, and back to the front when there is none.
+export class TorsoSmoother {
+  constructor(tau = 0.3, holdMs = 800) { this.tau = tau; this.holdMs = holdMs; this.reset(); }
+  reset() { this.turn = 0; this.lean = 0; this.target = null; this.time = -Infinity; }
+  measure(a, now) { this.target = a; this.time = now; }
+  step(dt, now) {
+    const t = this.target && now - this.time < this.holdMs ? this.target : {turn: 0, lean: 0};
+    const k = 1 - Math.exp(-Math.max(dt, 0) / this.tau);
+    this.turn += (t.turn - this.turn) * k; this.lean += (t.lean - this.lean) * k;
+    return {turn: this.turn, lean: this.lean};
+  }
 }

@@ -8,4 +8,6 @@
   identity components, stored as 8-bit values with one scale per component.
 - **LiteRT.js** (`lib/`) — © Google LLC, Apache License 2.0.
   https://www.npmjs.com/package/@litertjs/core
+- **MediaPipe Tasks Vision** 1.5.0 (`lib/mediapipe/`) and the `pose_landmarker_lite` model (`models/`)
+  — © Google LLC, Apache License 2.0. https://www.npmjs.com/package/@mediapipe/tasks-vision
 - **Manifold** (`lib/manifold/`) — Apache License 2.0. https://github.com/elalish/manifold
