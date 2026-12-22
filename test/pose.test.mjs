@@ -62,7 +62,8 @@ test('left shoulder further from the camera = turning the same way as a positive
 test('hidden, cropped or someone else\'s shoulders are ignored', () => {
   assert.equal(torsoAngles(null), null);
   assert.equal(torsoAngles(shoulders(10, 0, 0.3)), null);
-  const s = shoulders(10, 0); s.left.y = 1.1; assert.equal(torsoAngles(s), null);
+  const s = shoulders(10, 0); s.left.y = 1.1; assert.ok(torsoAngles(s));   // just below the picture is fine
+  s.left.y = 1.4; assert.equal(torsoAngles(s), null);
   assert.equal(torsoAngles(shoulders(10, 0), [0.6, 0.2, 0.9, 0.6]), null);
   assert.ok(torsoAngles(shoulders(10, 0), [0.4, 0.2, 0.6, 0.6]));
 });

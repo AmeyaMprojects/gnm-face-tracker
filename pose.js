@@ -65,7 +65,8 @@ export function bendOffset(head, P1) {
 // --------------------------------------------------------------------------
 // Torso direction from the two shoulders
 // --------------------------------------------------------------------------
-const MAX_TORSO_TURN = 70, MAX_TORSO_LEAN = 45, MIN_VISIBILITY = 0.6;
+const MAX_TORSO_TURN = 70, MAX_TORSO_LEAN = 45, MIN_VISIBILITY = 0.5;
+const MARGIN_X = 0.15, MARGIN_Y = 0.25;   // how far outside the picture a shoulder may be: it's still estimated well there
 const clamp = (v, m) => Math.max(-m, Math.min(m, v));
 
 // Turn and lean in degrees, or null if the shoulders can't be trusted. The line
@@ -75,7 +76,7 @@ const clamp = (v, m) => Math.max(-m, Math.min(m, v));
 export function torsoAngles(s, faceBox) {
   if (!s) return null;
   for (const p of [s.left, s.right]) {
-    if (!(p.visibility >= MIN_VISIBILITY) || p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1) return null;
+    if (!(p.visibility >= MIN_VISIBILITY) || p.x < -MARGIN_X || p.x > 1 + MARGIN_X || p.y < 0 || p.y > 1 + MARGIN_Y) return null;
   }
   if (faceBox) {   // the nose must be on the tracked face: not someone else's body
     const [x0, y0, x1, y1] = faceBox;

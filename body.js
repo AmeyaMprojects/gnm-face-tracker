@@ -1,7 +1,7 @@
 // Shoulder tracking: sends a few frames a second to body-worker.js and keeps a
 // smoothed torso direction. Falls back to "facing the camera" when the
 // shoulders can't be seen.
-import {torsoAngles, TorsoSmoother, torsoRotation} from './pose.js';
+import {torsoAngles, TorsoSmoother, torsoRotation} from './pose.js?v=2';
 
 const INTERVAL_MS = 200, MAX_SIDE = 512;
 
@@ -10,7 +10,7 @@ export const body = {
   smoother: new TorsoSmoother(), seen: false,
   start() {
     if (this.worker) return;
-    this.worker = new Worker(new URL('./body-worker.js', import.meta.url), {type: 'module'});
+    this.worker = new Worker(new URL('./body-worker.js?v=2', import.meta.url), {type: 'module'});
     this.worker.onerror = (e) => { this.error = e.message || 'could not start'; this.ready = false; };
     this.worker.onmessage = ({data}) => {
       if (data.type === 'ready') { this.ready = true; this.backend = data.backend; }
