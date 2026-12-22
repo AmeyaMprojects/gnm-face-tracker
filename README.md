@@ -3,7 +3,7 @@
 Live webcam face tracking in the browser with Google's
 [GNM](https://github.com/google/gnm) head model.
 
-**Open it:** https://pdaa.github.io/gnm-face-tracker/
+**Open it:** https://ameyamprojects.github.io/gnm-face-tracker/
 
 - 729 face landmarks per frame from GNM's `edge_xxs` landmark model (LiteRT.js,
   on the GPU with WebGPU when available, otherwise multi-threaded CPU)
@@ -39,8 +39,8 @@ The first visit downloads about 80 MB of models; your browser caches them.
 ## Changes in this copy
 
 Modified from [Pdaa/gnm-face-tracker](https://github.com/Pdaa/gnm-face-tracker), under the
-same Apache License 2.0 (see `LICENSE` and `NOTICE.md`). The "Open it" link above is
-the original app, without these changes.
+same Apache License 2.0 (see `LICENSE` and `NOTICE.md`). The original app,
+without these changes, is at https://pdaa.github.io/gnm-face-tracker/.
 
 - **Neck follows** (on by default): head turns, nods and tilts bend the neck
   while the bust stays still. The original rotated the whole bust.
