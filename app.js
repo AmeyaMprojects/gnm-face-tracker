@@ -1,3 +1,4 @@
+// Modified from the original (https://github.com/Pdaa/gnm-face-tracker) by AmeyaMprojects, 2026: see "Changes in this copy" in README.md.
 // GNM Face Tracker: live webcam face tracking with Google's GNM in the browser.
 //   1. GNM landmark model (edge_xxs, LiteRT.js) -> 729 face points per frame.
 //   2. Head pose: Gauss-Newton on the GNM Head landmark vertices (perspective).
