@@ -5,8 +5,8 @@
 //      on the GNM expression / identity coefficients.
 //   4. WebGL2 renders the GNM Head mesh; blendshapes are applied on the GPU.
 import {loadLiteRt, loadAndCompile, Tensor} from './lib/litert.js';
-import {FRONT, mat3vec, matmul3, rodrigues, rotToQuat, quatToVec, splitHeadPose, bendOffset} from './pose.js';
-import {body} from './body.js';
+import {FRONT, mat3vec, matmul3, rodrigues, rotToQuat, quatToVec, splitHeadPose, bendOffset} from './pose.js?v=2';
+import {body} from './body.js?v=2';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
@@ -16,6 +16,8 @@ const EXPAND = 0.2;               // ROI expansion factor (from model metadata)
 const CALIB_FRAMES = 60;
 const EXPR_REG = 3e-5, ID_REG = 3e-5;
 const DAMP = Number(params.get('damp')) || 3e-4;   // ties expressions to the previous frame
+const TONGUE_SIGMA = 0.01;        // landmark uncertainty at which a tongue point counts half
+const TONGUE_REG = Number(params.get('tonguereg')) || 1e-4;   // keeps the tongue at rest unless it's clearly seen
 const HOLD_MS = 400;              // keep showing the last pose this long when a frame drops
 
 // --------------------------------------------------------------------------
@@ -345,14 +347,29 @@ function setupHead(buf) {
       B[o] = q[off + v] * sc; B[o + 1] = q[off + v + 1] * sc; B[o + 2] = q[off + v + 2] * sc;
     }
   }
+  // Tongue: components after the fitted ones (the last component is the pupils),
+  // solved separately on the landmarks that lie on the tongue
+  const NT = NEr - 1 - NE, tongueLm = [];
+  for (let l = 0; l < L; l++) {
+    let m = 0;
+    for (let k = 0; k < NT; k++) for (let c = 0; c < 3; c++) m = Math.max(m, Math.abs(exprQ[((NE + k) * V + idx[l]) * 3 + c]) * seR[NE + k]);
+    if (m > 1e-3) tongueLm.push(l);   // moves by more than 1 mm
+  }
+  const TB = new Float64Array(NT * tongueLm.length * 3);   // TB[k][landmark][xyz]
+  for (let k = 0; k < NT; k++) tongueLm.forEach((l, i) => {
+    for (let c = 0; c < 3; c++) TB[(k * tongueLm.length + i) * 3 + c] = exprQ[((NE + k) * V + idx[l]) * 3 + c] * seR[NE + k];
+  });
   const lmT = new Float64Array(L * 3);
   for (let l = 0; l < L; l++) for (let c = 0; c < 3; c++) lmT[l * 3 + c] = T[idx[l] * 3 + c];
   const cm = [0, 0, 0];
   for (let l = 0; l < L; l++) for (let c = 0; c < 3; c++) cm[c] += lmT[l * 3 + c] / L;
   let xr = [Infinity, -Infinity];
   for (let l = 0; l < L; l++) { xr[0] = Math.min(xr[0], lmT[l * 3]); xr[1] = Math.max(xr[1], lmT[l * 3]); }
-  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm,
-       skin: new Uint8Array(buf.skin), o2p: new Float32Array(buf.o2p), parts: new Uint16Array(buf.parts),
+  const parts = new Uint16Array(buf.parts), [to, tn] = meta.parts.tongue;
+  let t0 = Infinity, t1 = 0;   // the tongue's vertices are consecutive
+  for (const v of parts.subarray(to, to + tn)) { t0 = Math.min(t0, v); t1 = Math.max(t1, v); }
+  H = {meta, tongueV: [t0, t1], V, NE, NI, NT, tongueLm, TB, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm,
+       skin: new Uint8Array(buf.skin), o2p: new Float32Array(buf.o2p), parts,
        bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
        lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
        tris: new Uint16Array(buf.tris), conn: meta.connectivity};
@@ -362,7 +379,7 @@ const fit = {
   R: null, t: null, beta: null, alpha: null, calib: 0, K: null,
   reset() { this.R = null; this.t = null; },
   init() {
-    this.beta = new Float64Array(H.NE); this.alpha = new Float64Array(H.NI);
+    this.beta = new Float64Array(H.NE); this.alpha = new Float64Array(H.NI); this.tongue = new Float64Array(H.NT);
     this.X = new Float64Array(H.L * 3); this.calib = 0;
   },
   recalibrate() { this.alpha.fill(0); this.calib = 0; manip.updateIdentity(); },
@@ -377,7 +394,41 @@ const fit = {
       const o = p * n;
       for (let i = 0; i < n; i++) X[i] += c * B[o + i];
     }
+    const {NT, tongueLm, TB} = H, m = tongueLm.length;
+    for (let k = 0; k < NT; k++) {
+      const c = this.tongue[k];
+      if (c) for (let i = 0; i < m; i++) for (let d = 0; d < 3; d++) X[tongueLm[i] * 3 + d] += c * TB[(k * m + i) * 3 + d];
+    }
     return X;
+  },
+  expression() {   // all tracked components: face, then tongue
+    const e = new Float64Array(H.NE + H.NT); e.set(this.beta); e.set(this.tongue, H.NE); return e;
+  },
+  // Regularised Gauss-Newton on the tongue landmarks. Points the model is
+  // unsure about (hidden behind the lips) count less, so the tongue relaxes.
+  solveTongue(obs, sig, faceScale) {
+    const {NT, tongueLm, TB} = H, m = tongueLm.length, R = this.R, t = this.t, {f, cx, cy} = this.K;
+    const X = this.points(), A = new Float64Array(NT * NT), g = new Float64Array(NT), ju = new Float64Array(NT), jv = new Float64Array(NT);
+    for (let i = 0; i < m; i++) {
+      const l = tongueLm[i], p = mat3vec(R, [X[3 * l], X[3 * l + 1], X[3 * l + 2]]);
+      const x = p[0] + t[0], y = p[1] + t[1], z = Math.max(p[2] + t[2], 1e-6), s = f / z / faceScale;
+      const ru = (obs[2 * l] - (f * x / z + cx)) / faceScale, rv = (obs[2 * l + 1] - (f * y / z + cy)) / faceScale;
+      const w = 1 / (1 + (sig[l] / TONGUE_SIGMA) ** 2);
+      for (let k = 0; k < NT; k++) {
+        const o = (k * m + i) * 3, d = mat3vec(R, [TB[o], TB[o + 1], TB[o + 2]]);
+        ju[k] = s * (d[0] - (x / z) * d[2]); jv[k] = s * (d[1] - (y / z) * d[2]);
+      }
+      for (let a = 0; a < NT; a++) {
+        g[a] += w * (ju[a] * ru + jv[a] * rv);
+        for (let b = a; b < NT; b++) A[a * NT + b] += w * (ju[a] * ju[b] + jv[a] * jv[b]);
+      }
+    }
+    for (let a = 0; a < NT; a++) {
+      for (let b = 0; b < a; b++) A[a * NT + b] = A[b * NT + a];
+      A[a * NT + a] += TONGUE_REG; g[a] -= TONGUE_REG * this.tongue[a];
+    }
+    const d = solveDense(A, g, NT);
+    if (d) for (let k = 0; k < NT; k++) this.tongue[k] = Math.max(-3, Math.min(3, this.tongue[k] + d[k]));
   },
   initPose(obs) {
     const {f, cx, cy} = this.K;
@@ -476,7 +527,7 @@ const fit = {
       else this.alpha[p - NE] = Math.max(-4, Math.min(4, this.alpha[p - NE] + dv));
     }
   },
-  step(obs, doExpr) {
+  step(obs, doExpr, sig) {
     const [x0, y0, x1, y1] = bbox(obs);
     const faceScale = Math.max(Math.hypot(x1 - x0, y1 - y0), 1);
     let iters = 3;
@@ -485,6 +536,7 @@ const fit = {
     if (doExpr) {
       const calibrating = this.calib < CALIB_FRAMES;
       this.solveShape(obs, faceScale, calibrating);
+      if (sig) this.solveTongue(obs, sig, faceScale);
       if (calibrating) {
         this.calib++;
         if (this.calib % 2 === 0 || this.calib === CALIB_FRAMES) manip.updateIdentity();
@@ -606,9 +658,12 @@ uniform mat4 uJ[4];              // joint transforms (model space)
 uniform highp sampler2D uBasis;  // RGBA8_SNORM, texel (k*V + v)
 uniform highp sampler2D uCoef;   // R32F, coef[k] (already * scale * 127)
 uniform int uNumExpr, uV;
+uniform ivec2 uTongue;           // first and last tongue vertex
 uniform mat3 uR; uniform vec3 uT; uniform mat4 uProj;
 out vec3 vPos;
+flat out float vTongue;
 void main() {
+  vTongue = gl_VertexID >= uTongue.x && gl_VertexID <= uTongue.y ? 1.0 : 0.0;
   vec3 p = aBase;
   int v = gl_VertexID;
   for (int k = 0; k < uNumExpr; k++) {
@@ -626,6 +681,7 @@ void main() {
 const FS = `#version 300 es
 precision highp float;
 in vec3 vPos;
+flat in float vTongue;
 uniform vec3 uColor; uniform float uAlpha;
 out vec4 o;
 void main() {
@@ -637,7 +693,8 @@ void main() {
   float d = max(dot(n, L), 0.0), d2 = max(dot(n, L2), 0.0);
   float rim = pow(1.0 - max(dot(n, toCam), 0.0), 2.5);
   float spec = pow(max(dot(reflect(-L, n), toCam), 0.0), 24.0);
-  vec3 c = uColor * (0.20 + 0.72 * d + 0.22 * d2) + 0.10 * spec + 0.28 * rim * vec3(0.88, 0.95, 1.0);
+  vec3 base = mix(uColor, vec3(0.93, 0.45, 0.50), vTongue);   // pink tongue
+  vec3 c = base * (0.20 + 0.72 * d + 0.22 * d2) + 0.10 * spec + 0.28 * rim * vec3(0.88, 0.95, 1.0);
   o = vec4(c * uAlpha, uAlpha);
 }`;
 
@@ -654,7 +711,7 @@ const renderer = {
     if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
     this.pr = pr;
     this.u = {};
-    for (const n of ['uBasis', 'uCoef', 'uNumExpr', 'uV', 'uR', 'uT', 'uProj', 'uColor', 'uAlpha', 'uJ']) this.u[n] = gl.getUniformLocation(pr, n);
+    for (const n of ['uBasis', 'uCoef', 'uNumExpr', 'uV', 'uR', 'uT', 'uProj', 'uColor', 'uAlpha', 'uJ', 'uTongue']) this.u[n] = gl.getUniformLocation(pr, n);
     const {V} = H, NE = H.NEr;
     // basis texture
     const texels = NE * V, rows = Math.ceil(texels / 4096);
@@ -726,6 +783,7 @@ const renderer = {
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.coefTex);
     gl.uniform1i(this.u.uBasis, 0); gl.uniform1i(this.u.uCoef, 1);
     gl.uniform1i(this.u.uNumExpr, H.NEr); gl.uniform1i(this.u.uV, H.V);
+    gl.uniform2i(this.u.uTongue, H.tongueV[0], H.tongueV[1]);
     gl.uniformMatrix4fv(this.u.uJ, false, this.joints);
     // OpenCV-style R (row-major) -> GLSL column-major mat3
     gl.uniformMatrix3fv(this.u.uR, false, [R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]]);
@@ -1371,7 +1429,7 @@ let pendingSend = null;
 const stage = $('stage');
 const state = {running: false, src: null, w: 0, h: 0, lastT: 0, fps: 0, stream: null};
 const stats = {frames: 0, tracked: 0, rms: [], poses: [], shown: [], exprShown: [], lmMs: [], fitMs: []};
-window.__gnm = {stats, fit, tracker, body, get sender() { return sender; }};
+window.__gnm = {H: () => H, stats, fit, tracker, body, get sender() { return sender; }};
 const smoothExpr = new OneEuro(2.0, 0.25), smoothRot = new RotSmoother(1.2, 0.6), smoothPos = new OneEuro(1.2, 4.0);
 let lastPred = null;
 
@@ -1462,7 +1520,7 @@ async function loop() {
       lmMs = performance.now() - t0;
       if (pred) {
         const t1 = performance.now();
-        ok = fit.step(pred.pts, $('tExpr').checked);
+        ok = fit.step(pred.pts, $('tExpr').checked, pred.sig);
         fitMs = performance.now() - t1;
         if (!ok) tracker.roi = null;
       }
@@ -1500,7 +1558,7 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   const hud = [];
   let R = null, t = null, trackedE = null, live = ok || holding;
   if (ok) {
-    const e = smoothExpr.filter(fit.beta, dt);
+    const e = smoothExpr.filter(fit.expression(), dt);
     R = smoothRot.filter(fit.R, dt); t = Array.from(smoothPos.filter(fit.t, dt));
     view.R = R; view.t = t; view.e = Float64Array.from(e); view.pts = lastPred.pts; view.time = performance.now();
     trackedE = e;

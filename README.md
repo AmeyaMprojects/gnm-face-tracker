@@ -47,6 +47,9 @@ Modified from [Pdaa/gnm-face-tracker](https://github.com/Pdaa/gnm-face-tracker).
   a second in a worker (`body-worker.js`). They turn and lean the bust, and the
   neck bends by the difference between head and shoulders. If the shoulders are
   out of view, the bust eases back to facing the camera.
+- **Tongue:** 66 of the face model's points are on the tongue. They now drive the 3D
+  head's 32 tongue controls (the original left the tongue still), and it's drawn pink.
+  It's also part of what's sent to other apps.
 - Shoulder turn is a depth guess from one camera, so expect errors of 5 to 15
   degrees. Lean is more reliable. Leaning forwards isn't detected.
 - STL export is unchanged: it ignores the tracked head turn.
